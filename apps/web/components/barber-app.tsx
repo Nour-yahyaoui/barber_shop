@@ -682,7 +682,6 @@ export default function BarberApp() {
                     `${filteredShops.length} salons à découvrir`,
                     `${filteredShops.length} صالونات لاكتشافها`,
                   )}
-                  <span className="demo-tag">{t('DÉMO', 'تجريبي')}</span>
                 </span>
               </div>
               <div className="discovery-tools">
