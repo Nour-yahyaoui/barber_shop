@@ -1429,10 +1429,9 @@ export default function BarberApp() {
                     {t('Se déconnecter', 'تسجيل الخروج')}
                   </button>
                 </section>
-                {barber && (
-                  <section className="preferences-card shop-card">
-                    <h2>{t('Mon salon.', 'صالوني.')}</h2>
-                    {state.shop ? (
+                <section className="preferences-card shop-card">
+                  <h2>{t('Mon salon.', 'صالوني.')}</h2>
+                  {state.shop ? (
                       <>
                         <div className="preference-row">
                           <div>
@@ -1460,25 +1459,51 @@ export default function BarberApp() {
                       <>
                         <p className="small-note">
                           {t(
-                            'Vous êtes barbier sans salon ? Créez-le en une minute : nom, adresse, quartier. Il rejoint le catalogue et votre agenda.',
-                            'حلّاق بدون صالون؟ أنشئه في دقيقة: الاسم، العنوان، الحي. ينضم إلى الكتالوج وأجندتك.',
+                            'Coiffeur de métier ? Ouvrez votre salon en trois champs : nom, quartier, adresse. Il rejoint le catalogue et ses réservations arrivent dans votre agenda.',
+                            'حلّاق محترف؟ افتح صالونك بثلاثة حقول: الاسم، الحي، العنوان. ينضم إلى الكتالوج وتصل حجوزاته إلى أجندتك.',
                           )}
                         </p>
-                        <button
-                          className="button primary full"
-                          disabled={busy}
-                          onClick={() => {
-                            setError('');
-                            open('shop');
-                          }}
-                        >
-                          <Icon name="sparkles" size={16} />
-                          {t('Ouvrir mon salon', 'افتح صالوني')}
-                        </button>
+                        {state.demo ? (
+                          <button
+                            className="google-button"
+                            onClick={() => window.location.assign('/api/auth/google/start')}
+                          >
+                            <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+                              <path
+                                fill="#4285F4"
+                                d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.4a5.5 5.5 0 0 1-2.4 3.6v3h3.9c2.3-2.1 3.6-5.2 3.6-8.8Z"
+                              />
+                              <path
+                                fill="#34A853"
+                                d="M12 24c3.2 0 5.9-1.1 7.9-2.9l-3.9-3c-1.1.7-2.4 1.1-4 1.1-3.1 0-5.7-2.1-6.6-4.9H1.4v3.1A12 12 0 0 0 12 24Z"
+                              />
+                              <path
+                                fill="#FBBC05"
+                                d="M5.4 14.3a7.2 7.2 0 0 1 0-4.6V6.6H1.4a12 12 0 0 0 0 10.8l4-3.1Z"
+                              />
+                              <path
+                                fill="#EA4335"
+                                d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4A12 12 0 0 0 1.4 6.6l4 3.1C6.3 6.9 8.9 4.8 12 4.8Z"
+                              />
+                            </svg>
+                            {t('Continuer avec Google', 'المتابعة عبر Google')}
+                          </button>
+                        ) : (
+                          <button
+                            className="button primary full"
+                            disabled={busy}
+                            onClick={() => {
+                              setError('');
+                              open('shop');
+                            }}
+                          >
+                            <Icon name="sparkles" size={16} />
+                            {t('Ouvrir mon salon', 'افتح صالوني')}
+                          </button>
+                        )}
                       </>
                     )}
                   </section>
-                )}
                 <section className="preferences-card">
                   <h2>{t('À votre façon.', 'على ذوقك.')}</h2>
                   <div className="preference-row">
