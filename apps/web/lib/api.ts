@@ -64,6 +64,7 @@ export type State = {
   demo: boolean;
   provider?: string | null;
   profile?: { name: string; email: string; picture: string } | null;
+  shop?: { id: string; slug: string; name: string; address: string; area: string } | null;
   name: string;
   paid: boolean;
   stamps: number;

@@ -3,13 +3,30 @@ import Link from 'next/link';
 import type { Metadata } from 'next';
 import { shops, services } from '../../../../api/src/catalog';
 import { Icon } from '@/components/icons';
+
+type Salon = (typeof shops)[number];
+
+/** Static catalog plus the salons owners opened from the dashboard. */
+async function loadCatalog(): Promise<Salon[]> {
+  const base = process.env.API_INTERNAL_URL;
+  if (!base) return shops;
+  try {
+    const response = await fetch(`${base}/api/catalog`, { cache: 'no-store' });
+    if (!response.ok) return shops;
+    const data = (await response.json()) as { shops?: Salon[] };
+    return data.shops?.length ? data.shops : shops;
+  } catch {
+    return shops;
+  }
+}
 export async function generateMetadata({
   params,
 }: {
   params: Promise<{ slug: string }>;
 }): Promise<Metadata> {
   const { slug } = await params;
-  const shop = shops.find((s) => s.slug === slug);
+  const catalog = await loadCatalog();
+  const shop = catalog.find((s) => s.slug === slug);
   if (!shop) {
     return { title: 'Salon introuvable | barber.' };
   }
@@ -38,7 +55,8 @@ export async function generateMetadata({
 }
 export default async function Salon({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  const shop = shops.find((s) => s.slug === slug);
+  const catalog = await loadCatalog();
+  const shop = catalog.find((s) => s.slug === slug);
   if (!shop) notFound();
   const jsonLd = {
     '@context': 'https://schema.org',
@@ -53,7 +71,6 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
       addressLocality: shop.area,
       addressCountry: 'TN',
     },
-    priceRange: `${shop.price} DT`,
     isPartOf: {
       '@type': 'WebSite',
       name: 'barber.',
@@ -95,7 +112,7 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
                   <strong>{service.name}</strong>
                   <small>{service.minutes} minutes</small>
                 </span>
-                <strong>{shop.price + service.extra} DT</strong>
+                <strong>{service.minutes} min</strong>
               </div>
             ))}
           </section>

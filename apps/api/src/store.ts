@@ -102,6 +102,15 @@ export async function ensureSchema(db: Db): Promise<void> {
        FOREIGN KEY (shop_id, service_id) REFERENCES barber.services(shop_id, id)
      )`,
   );
+  await db.query('ALTER TABLE barber.shops ADD COLUMN IF NOT EXISTS area text');
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.memberships (
+       shop_id uuid NOT NULL REFERENCES barber.shops(id),
+       user_id uuid NOT NULL REFERENCES barber.users(id),
+       created_at timestamptz NOT NULL DEFAULT now(),
+       PRIMARY KEY (shop_id, user_id)
+     )`,
+  );
   await db.query(
     'CREATE INDEX IF NOT EXISTS bookings_customer_idx ON barber.bookings (customer_id, starts_at DESC)',
   );
@@ -165,6 +174,82 @@ export async function findUser(db: Db, subject: string): Promise<string | null> 
   return rows[0]?.id ?? null;
 }
 
+export type ShopRow = { id: string; slug: string; name: string; address: string; area: string | null };
+
+function slugify(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
+/** Create a salon owned by `userId`, seed its price list, and return the row. */
+export async function createShop(
+  db: Db,
+  userId: string,
+  input: { name: string; address: string; area: string; id: string },
+): Promise<ShopRow> {
+  const base = slugify(input.name) || 'salon';
+  let slug = base;
+  for (let attempt = 1; attempt < 20; attempt++) {
+    const { rows } = await db.query<{ slug: string }>(
+      'SELECT slug FROM barber.shops WHERE slug = $1',
+      [slug],
+    );
+    if (!rows.length) break;
+    slug = `${base}-${attempt + 1}`;
+  }
+  const { rows } = await db.query<ShopRow>(
+    `INSERT INTO barber.shops (id, slug, name, address, area)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, slug, name, address, area`,
+    [input.id, slug, input.name.slice(0, 100), input.address.slice(0, 200), input.area.slice(0, 60)],
+  );
+  await db.query(
+    'INSERT INTO barber.memberships (shop_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+    [input.id, userId],
+  );
+  for (const service of catalogServices) {
+    await db.query(
+      `INSERT INTO barber.services (shop_id, id, name, minutes, price_millimes)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (shop_id, id) DO NOTHING`,
+      [input.id, SERVICE_IDS[service.id], service.name, service.minutes, 0],
+    );
+  }
+  return rows[0];
+}
+
+export async function findShopByOwner(db: Db, userId: string): Promise<ShopRow | null> {
+  const { rows } = await db.query<ShopRow>(
+    `SELECT s.id, s.slug, s.name, s.address, s.area
+     FROM barber.shops s JOIN barber.memberships m ON m.shop_id = s.id
+     WHERE m.user_id = $1 ORDER BY m.created_at LIMIT 1`,
+    [userId],
+  );
+  return rows[0] ?? null;
+}
+
+export async function listShops(db: Db): Promise<ShopRow[]> {
+  const { rows } = await db.query<ShopRow>(
+    'SELECT id, slug, name, address, area FROM barber.shops ORDER BY name',
+  );
+  return rows;
+}
+
+export function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** Booking rows keep the uuid for salons created from the dashboard. */
+function shopIdFor(value: string): string | null {
+  if (SHOP_IDS[value]) return SHOP_IDS[value];
+  return isUuid(value) ? value : null;
+}
+
 /** Write the agenda of one customer, replacing whatever was stored for them. */
 export async function saveBookings(
   db: Db,
@@ -174,14 +259,14 @@ export async function saveBookings(
   const shopUuids = Object.values(SHOP_IDS);
   const run = async (query: QueryFn) => {
     const kept = bookings
-      .filter((b) => SHOP_IDS[b.shopId] && SERVICE_IDS[b.service])
+      .filter((b) => shopIdFor(b.shopId) && SERVICE_IDS[b.service])
       .map((b) => b.id);
     await query(
       'DELETE FROM barber.bookings WHERE customer_id = $1 AND shop_id = ANY($2::uuid[]) AND NOT (id = ANY($3::uuid[]))',
       [customerId, shopUuids, kept],
     );
     for (const booking of bookings) {
-      const shopId = SHOP_IDS[booking.shopId];
+      const shopId = shopIdFor(booking.shopId);
       const serviceId = SERVICE_IDS[booking.service];
       if (!shopId || !serviceId) continue;
       await query(
@@ -250,6 +335,10 @@ export async function loadBookings(db: Db, customerId: string): Promise<Booking[
 export async function loadShopBookings(db: Db, shopSlug: string): Promise<Booking[]> {
   const shopId = SHOP_IDS[shopSlug];
   if (!shopId) return [];
+  return loadShopBookingsById(db, shopId);
+}
+
+export async function loadShopBookingsById(db: Db, shopId: string): Promise<Booking[]> {
   const { rows } = await db.query<BookingRow & { display_name: string }>(
     `SELECT b.id, b.shop_id, b.service_id, b.starts_at, b.minutes, b.price_millimes, b.status,
             u.display_name
@@ -261,7 +350,7 @@ export async function loadShopBookings(db: Db, shopSlug: string): Promise<Bookin
     const at = row.starts_at instanceof Date ? row.starts_at : new Date(row.starts_at);
     return {
       id: row.id,
-      shopId: shopSlug,
+      shopId: SHOP_IDS_BY_UUID[row.shop_id] ?? row.shop_id,
       customer: row.display_name,
       service: SERVICE_IDS_BY_NUMBER[row.service_id] ?? 'cut',
       date: dateFormat.format(at),

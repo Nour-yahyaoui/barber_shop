@@ -9,7 +9,7 @@ import { QrScanner } from './qr-scanner';
 import { api, ApiError, type Booking, type Shop, type State } from '@/lib/api';
 
 type Tab = 'discover' | 'bookings' | 'loyalty' | 'profile';
-type Modal = 'login' | 'booking' | 'rate' | 'invite' | 'reward' | 'scan' | 'subscription' | null;
+type Modal = 'login' | 'booking' | 'rate' | 'invite' | 'reward' | 'scan' | 'subscription' | 'shop' | null;
 const serviceNames: Record<string, string> = {
   cut: 'Coupe signature',
   beard: 'Taille de barbe',
@@ -88,6 +88,9 @@ export default function BarberApp() {
   const [dark, setDark] = useState(false);
   const [tab, setTab] = useState<Tab>('discover');
   const [modal, setModal] = useState<Modal>(null);
+  const [shopName, setShopName] = useState('');
+  const [shopArea, setShopArea] = useState('');
+  const [shopAddress, setShopAddress] = useState('');
   const [state, setState] = useState<State | null>(null);
   const [shops, setShops] = useState<Shop[]>([]);
   const [loading, setLoading] = useState(true);
@@ -668,22 +671,22 @@ export default function BarberApp() {
                   <div className="barber-service-card">
                     <img src="/images/service-cut.jpg" alt={s('Coupe classique', 'حلاقة كلاسيكية')} />
                     <strong>{t('Coupe classique', 'حلاقة كلاسيكية')}</strong>
-                    <small>{t('À partir de 25 TND', 'ابتداءً من 25 د.ت')}</small>
+                    <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
                   <div className="barber-service-card">
                     <img src="/images/service-beard.jpg" alt={s('Taille de barbe', 'تشذيب اللحية')} />
                     <strong>{t('Taille de barbe', 'تشذيب اللحية')}</strong>
-                    <small>{t('À partir de 20 TND', 'ابتداءً من 20 د.ت')}</small>
+                    <small>{t('20 min', '20 دقيقة')}</small>
                   </div>
                   <div className="barber-service-card">
                     <img src="/images/service-style.jpg" alt={s('Coiffure stylée', 'تصفيف عصري')} />
                     <strong>{t('Coiffure stylée', 'تصفيف عصري')}</strong>
-                    <small>{t('À partir de 30 TND', 'ابتداءً من 30 د.ت')}</small>
+                    <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
                   <div className="barber-service-card">
                     <img src="/images/service-facial.jpg" alt={s('Soin du visage', 'العناية بالبشرة')} />
                     <strong>{t('Soin du visage', 'العناية بالبشرة')}</strong>
-                    <small>{t('À partir de 30 TND', 'ابتداءً من 30 د.ت')}</small>
+                    <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
                 </div>
                 <div className="benefits">
@@ -871,14 +874,8 @@ export default function BarberApp() {
                         </div>
                         <div className="shop-card-bottom">
                           <div>
-                            <strong>
-                              {shop.price}
-                              <span> DT</span>
-                            </strong>
-                            <small>
-                              {t('la coupe', 'للقصّة')}
-                              <span> · {shop.minutes} min</span>
-                            </small>
+                            <strong>{shop.minutes} min</strong>
+                            <small>{t('la coupe', 'للقصّة')}</small>
                           </div>
                           <button className="book-button" onClick={() => startBooking(shop)}>
                             {t('Réserver', 'احجز')}
@@ -1070,9 +1067,7 @@ export default function BarberApp() {
                               </span>
                             </p>
                           </div>
-                          <strong className="booking-price">
-                            {b.price} <small>DT</small>
-                          </strong>
+                          <strong className="booking-price">{b.minutes} min</strong>
                           <div className="booking-actions">
                             {barber ? (
                               <>
@@ -1371,11 +1366,22 @@ export default function BarberApp() {
               <div className="profile-grid">
                 <section className="profile-card">
                   <div className="profile-avatar">{barber ? 'K' : 'Y'}</div>
-                  <span className="demo-tag">{t('COMPTE DE DÉMONSTRATION', 'حساب تجريبي')}</span>
+                  <span className="demo-tag">
+                    {state.demo
+                      ? t('COMPTE DE DÉMONSTRATION', 'حساب تجريبي')
+                      : t('COMPTE CONNECTÉ', 'حساب متصل')}
+                  </span>
                   <h2>{state.name}</h2>
                   <p>
                     {barber
-                      ? 'L’Atelier du Barbier · La Marsa'
+                      ? s(
+                          state.shop
+                            ? `${state.shop.name} · ${state.shop.area}`
+                            : 'Pas encore de salon',
+                          state.shop
+                            ? `${state.shop.name} · ${state.shop.area}`
+                            : 'لا صالون بعد',
+                        )
                       : t('Membre du club des bien coiffés', 'عضو نادي الأناقة')}
                   </p>
                   <div className="profile-stat">
@@ -1423,6 +1429,56 @@ export default function BarberApp() {
                     {t('Se déconnecter', 'تسجيل الخروج')}
                   </button>
                 </section>
+                {barber && (
+                  <section className="preferences-card shop-card">
+                    <h2>{t('Mon salon.', 'صالوني.')}</h2>
+                    {state.shop ? (
+                      <>
+                        <div className="preference-row">
+                          <div>
+                            <Icon name="pin" />
+                            <span>
+                              <strong>{state.shop.name}</strong>
+                              <small>
+                                {state.shop.area} · {state.shop.address}
+                              </small>
+                            </span>
+                          </div>
+                        </div>
+                        <p className="small-note">
+                          {t(
+                            'Votre salon est en ligne et visible dans la découverte. Les réservations arrivent dans votre agenda.',
+                            'صالونك متاح الآن ويظهر في الاستكشاف، والحجوزات تصل إلى أجندتك.',
+                          )}
+                        </p>
+                        <a className="button outline full" href={`/salons/${state.shop.slug}`}>
+                          {t('Voir la page du salon', 'زر صفحة الصالون')}
+                          <Icon name="right" size={16} />
+                        </a>
+                      </>
+                    ) : (
+                      <>
+                        <p className="small-note">
+                          {t(
+                            'Vous êtes barbier sans salon ? Créez-le en une minute : nom, adresse, quartier. Il rejoint le catalogue et votre agenda.',
+                            'حلّاق بدون صالون؟ أنشئه في دقيقة: الاسم، العنوان، الحي. ينضم إلى الكتالوج وأجندتك.',
+                          )}
+                        </p>
+                        <button
+                          className="button primary full"
+                          disabled={busy}
+                          onClick={() => {
+                            setError('');
+                            open('shop');
+                          }}
+                        >
+                          <Icon name="sparkles" size={16} />
+                          {t('Ouvrir mon salon', 'افتح صالوني')}
+                        </button>
+                      </>
+                    )}
+                  </section>
+                )}
                 <section className="preferences-card">
                   <h2>{t('À votre façon.', 'على ذوقك.')}</h2>
                   <div className="preference-row">
@@ -1574,6 +1630,8 @@ export default function BarberApp() {
                         ? t('Valider une coupe offerte.', 'تأكيد حلاقة مجانية.')
                         : modal === 'subscription'
                           ? t('Votre prochain chapitre.', 'فصلك القادم.')
+                          : modal === 'shop'
+                            ? t('Ouvrez votre salon.', 'افتح صالونك.')
                           : t('Les nouvelles du salon.', 'أخبار الصالون.')
           }
           onClose={() => {
@@ -1712,9 +1770,7 @@ export default function BarberApp() {
                           <Bidi text={(ar ? serviceArabic : serviceNames)[id]} />
                           <small>{id === 'cut' ? '30' : id === 'beard' ? '20' : '50'} min</small>
                         </span>
-                        <strong>
-                          {selected.price + (id === 'beard' ? -10 : id === 'combo' ? 15 : 0)} DT
-                        </strong>
+
                       </label>
                     ))}
                   </div>
@@ -1750,9 +1806,9 @@ export default function BarberApp() {
                   </div>
                 </fieldset>
                 <div className="booking-summary">
-                  <span>{t('À régler au salon', 'الدفع في الصالون')}</span>
+                  <span>{t('Durée du rendez-vous', 'مدة الموعد')}</span>
                   <strong>
-                    {selected.price + (service === 'beard' ? -10 : service === 'combo' ? 15 : 0)} DT
+                    {service === 'beard' ? '20' : service === 'combo' ? '50' : '30'} min
                   </strong>
                 </div>
                 <button type="submit" className="button primary full" disabled={busy}>
@@ -1777,8 +1833,8 @@ export default function BarberApp() {
                 </div>
                 <p className="dialog-description">
                   {t(
-                    `Confirmez que ${ratedBooking.customer} a terminé sa séance et réglé ${ratedBooking.price} DT au salon.`,
-                    `أكد أن ${ratedBooking.customer} أكمل جلسته ودفع ${ratedBooking.price} DT في الصالون.`,
+                    `Confirmez que ${ratedBooking.customer} a terminé sa séance et réglé au salon.`,
+                    `أكد أن ${ratedBooking.customer} أكمل جلسته ودفع في الصالون.`,
                   )}
                 </p>
                 <div className="notice">
@@ -2022,6 +2078,85 @@ export default function BarberApp() {
                 )}
               </p>
             </form>
+          )}
+          {modal === 'shop' && (
+            <>
+              <p className="dialog-description">
+                {t(
+                  'Trois champs, et votre salon entre dans le catalogue barber. Les clients réservent, vous confirmez.',
+                  'ثلاثة حقول فقط، ويظهر صالونك في كتالوج barber: العملاء يحجزون وأنت تؤكد.',
+                )}
+              </p>
+              <label className="form-label">
+                {t('Nom du salon', 'اسم الصالون')}
+                <input
+                  type="text"
+                  value={shopName}
+                  maxLength={60}
+                  required
+                  placeholder={s('Salon Amine', 'صالون أمين')}
+                  onChange={(e) => setShopName(e.target.value)}
+                />
+              </label>
+              <label className="form-label">
+                {t('Quartier', 'الحي')}
+                <input
+                  type="text"
+                  value={shopArea}
+                  maxLength={40}
+                  required
+                  placeholder={s('La Marsa', 'المرسى')}
+                  onChange={(e) => setShopArea(e.target.value)}
+                />
+              </label>
+              <label className="form-label">
+                {t('Adresse', 'العنوان')}
+                <input
+                  type="text"
+                  value={shopAddress}
+                  maxLength={90}
+                  required
+                  placeholder={s('12 rue du Port', '12 شارع الميناء')}
+                  onChange={(e) => setShopAddress(e.target.value)}
+                />
+              </label>
+              <button
+                className="button primary full"
+                disabled={busy || !shopName.trim() || !shopArea.trim() || !shopAddress.trim()}
+                onClick={() =>
+                  action(async () => {
+                    const created = await api<{ shop: { name: string; area: string } }>('/shops', {
+                      name: shopName.trim(),
+                      area: shopArea.trim(),
+                      address: shopAddress.trim(),
+                    });
+                    const next = await api<typeof state>('/state');
+                    if (next) setState(next);
+                    const catalog = await api<{ shops: Shop[] }>('/catalog');
+                    if (catalog?.shops) setShops(catalog.shops);
+                    setShopName('');
+                    setShopArea('');
+                    setShopAddress('');
+                    setModal(null);
+                    setToast(
+                      s(
+                        `${created.shop.name} est en ligne. Vos réservations arrivent ici.`,
+                        `${created.shop.name} متاح الآن. حجوزاتك تصل هنا.`,
+                      ),
+                    );
+                  })
+                }
+              >
+                {busy ? t('Création…', 'جارٍ الإنشاء…') : t('Créer mon salon', 'إنشاء الصالون')}
+                <Icon name="right" size={16} />
+              </button>
+              <p className="small-note">
+                {t(
+                  'Les prestations sont créées en « prix au salon » : vous fixez vos tarifs avec vos clients.',
+                  'الخدمات تُنشأ بـ«السعر في الصالون»: تحدّد أسعارك مع عملائك.',
+                )}
+              </p>
+            </>
           )}
           {modal === 'subscription' && (
             <>
