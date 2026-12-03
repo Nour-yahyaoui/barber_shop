@@ -62,6 +62,8 @@ export type Booking = {
 export type State = {
   role: 'customer' | 'barber';
   demo: boolean;
+  provider?: string | null;
+  profile?: { name: string; email: string; picture: string } | null;
   name: string;
   paid: boolean;
   stamps: number;

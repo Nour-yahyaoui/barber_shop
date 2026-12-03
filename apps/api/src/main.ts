@@ -19,11 +19,30 @@ import {
   redeem,
   stampBalance,
 } from './domain';
+type Profile = {
+  provider: 'google';
+  subject: string;
+  name: string;
+  email: string;
+  picture: string;
+  userId: string | null;
+};
+type Session = { worldId: string; role: Role; expires: number; profile?: Profile };
+
 const worlds = new Map<string, World>();
-const sessions = new Map<string, { worldId: string; role: Role; expires: number }>();
+const sessions = new Map<string, Session>();
 const attempts = new Map<string, { count: number; reset: number }>();
 const accountUploads = new Map<string, { id: string; url: string; kind: 'logo' | 'work'; createdAt: string }[]>();
 const MAX_UPLOADS_PER_ACCOUNT = 10;
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const OAUTH_ENABLED = Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
+const BARBER_EMAILS = new Set(
+  (process.env.BARBER_EMAILS || '')
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+);
 const pool = process.env.DATABASE_URL
   ? new Pool({ connectionString: process.env.DATABASE_URL })
   : null;
@@ -48,6 +67,173 @@ function verifyToken(token: string): Record<string, unknown> | null {
     return null;
   }
 }
+function firstHeader(value: string | string[] | undefined, fallback = ''): string {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return (raw || fallback).split(',')[0].trim();
+}
+
+/** Public URL of the site, as the browser sees it (the Next rewrite forwards the host). */
+function publicBaseUrl(req: Request): string {
+  const configured = process.env.PUBLIC_BASE_URL;
+  if (configured) return configured.replace(/\/+$/, '');
+  const proto = firstHeader(req.headers['x-forwarded-proto']) || req.protocol || 'https';
+  const host = firstHeader(req.headers['x-forwarded-host']) || firstHeader(req.headers.host);
+  return `${proto}://${host}`;
+}
+
+function googleRedirectUri(req: Request): string {
+  if (process.env.GOOGLE_REDIRECT_URI) return process.env.GOOGLE_REDIRECT_URI;
+  return `${publicBaseUrl(req)}/api/auth/google/callback`;
+}
+
+function cookieValue(req: Request, name: string): string | undefined {
+  const pattern = new RegExp(`(?:^|;\\s*)${name}=([A-Za-z0-9_-]+)`);
+  return req.headers.cookie?.match(pattern)?.[1];
+}
+
+function secureCookies(req: Request): boolean {
+  const configured = process.env.COOKIE_SECURE;
+  if (configured === 'true') return true;
+  if (configured === 'false') return false;
+  return publicBaseUrl(req).startsWith('https://');
+}
+
+function userWorld(profile: Profile): World {
+  const world = makeWorld();
+  world.paid = true;
+  world.stamps = 0;
+  world.bookings = [];
+  world.referrals = 0;
+  world.referralAwarded = false;
+  world.rewards = [];
+  world.events = [];
+  world.customer = profile.name;
+  return world;
+}
+
+/** Persist the Google identity in Neon when the database is reachable. */
+async function persistProfile(profile: Profile): Promise<string | null> {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO barber.users (id, google_subject, display_name)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (google_subject) DO UPDATE SET display_name = EXCLUDED.display_name
+       RETURNING id`,
+      [randomUUID(), profile.subject, profile.name.slice(0, 100)],
+    );
+    return rows[0]?.id ?? null;
+  } catch (error) {
+    console.error('profile upsert failed', error instanceof Error ? error.message : 'unknown');
+    return null;
+  }
+}
+
+function startGoogleAuth(req: Request, res: Response) {
+  if (!OAUTH_ENABLED)
+    throw new DomainError(503, 'Connexion Google indisponible : identifiants OAuth manquants.');
+  const state = randomBytes(24).toString('base64url');
+  res.cookie('barber_oauth', state, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: secureCookies(req),
+    maxAge: 600000,
+    path: '/',
+  });
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: googleRedirectUri(req),
+    response_type: 'code',
+    scope: 'openid email profile',
+    state,
+    prompt: 'select_account',
+  });
+  return res.redirect(302, `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
+}
+
+async function finishGoogleAuth(req: Request, res: Response) {
+  const fail = (reason: string) => res.redirect(302, `/?auth=error&reason=${reason}`);
+  if (!OAUTH_ENABLED) return fail('disabled');
+  const expectedState = cookieValue(req, 'barber_oauth');
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  if (!expectedState || !state || expectedState !== state) return fail('state');
+  res.clearCookie('barber_oauth', { path: '/' });
+  if (typeof req.query.error === 'string') return fail('cancelled');
+  const code = typeof req.query.code === 'string' ? req.query.code : '';
+  if (!code) return fail('cancelled');
+
+  let idToken = '';
+  try {
+    const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code,
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        redirect_uri: googleRedirectUri(req),
+        grant_type: 'authorization_code',
+      }),
+    });
+    if (!tokenResponse.ok) return fail('exchange');
+    const tokens = (await tokenResponse.json()) as { id_token?: unknown };
+    if (typeof tokens.id_token !== 'string') return fail('exchange');
+    idToken = tokens.id_token;
+  } catch {
+    return fail('exchange');
+  }
+
+  let claims: Record<string, unknown>;
+  try {
+    const infoResponse = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+    );
+    if (!infoResponse.ok) return fail('verify');
+    claims = (await infoResponse.json()) as Record<string, unknown>;
+  } catch {
+    return fail('verify');
+  }
+
+  const audience = String(claims.aud ?? '');
+  const subject = String(claims.sub ?? '');
+  const expiresAt = Number(claims.exp ?? 0) * 1000;
+  const email = String(claims.email ?? '').toLowerCase();
+  const emailVerified = String(claims.email_verified ?? '') === 'true';
+  if (audience !== GOOGLE_CLIENT_ID || !subject || !(expiresAt > Date.now()) || !email)
+    return fail('verify');
+  if (!emailVerified) return fail('unverified');
+
+  const profile: Profile = {
+    provider: 'google',
+    subject,
+    email,
+    name: String(claims.name ?? email.split('@')[0] ?? 'Client').slice(0, 100),
+    picture: String(claims.picture ?? ''),
+    userId: null,
+  };
+  profile.userId = await persistProfile(profile);
+
+  const role: Role = BARBER_EMAILS.has(email) ? 'barber' : 'customer';
+  const worldKey = `google:${subject}`;
+  let world = worlds.get(worldKey);
+  if (!world || world.expires < Date.now()) {
+    world = userWorld(profile);
+    worlds.set(worldKey, world);
+  }
+  world.customer = profile.name;
+
+  const token = randomBytes(32).toString('base64url');
+  sessions.set(token, { worldId: worldKey, role, expires: world.expires, profile });
+  res.cookie('barber_demo', token, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: secureCookies(req),
+    maxAge: 86400000,
+    path: '/',
+  });
+  return res.redirect(302, '/?auth=ok');
+}
+
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) if (s.expires < now) sessions.delete(id);
@@ -83,14 +269,17 @@ class ApiController {
       const world =
         session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
       if (path === '/health' && req.method === 'GET')
-        return res.json({ ok: true, mode: 'isolated-demo', persistence: 'ephemeral' });
+        return res.json({
+          ok: true,
+          oauth: OAUTH_ENABLED ? 'google' : 'disabled',
+          persistence: pool ? 'postgres' : 'memory',
+        });
       if (path === '/catalog' && req.method === 'GET')
         return res.json({ shops, services, demo: true });
-      if (path === '/auth/google')
-        throw new DomainError(
-          503,
-          'La connexion Google sera disponible après configuration OAuth. Utilisez la démo sans compte.',
-        );
+      if ((path === '/auth/google' || path === '/auth/google/start') && req.method === 'GET')
+        return startGoogleAuth(req, res);
+      if (path === '/auth/google/callback' && req.method === 'GET')
+        return finishGoogleAuth(req, res);
       if (path === '/auth/demo' && req.method === 'POST') {
         if (process.env.DEMO_ENABLED === 'false')
           throw new DomainError(403, 'Les accès de démonstration sont désactivés.');
@@ -129,11 +318,15 @@ class ApiController {
             ? w.paid
               ? w.bookings.filter((b) => b.shopId === 'atelier')
               : []
-            : w.bookings.filter((b) => b.customer === 'Yassine');
+            : w.bookings.filter((b) => b.customer === w.customer);
         return res.json({
           role,
-          demo: true,
-          name: role === 'barber' ? 'Karim' : 'Yassine',
+          demo: !session.profile,
+          provider: session.profile?.provider ?? null,
+          profile: session.profile
+            ? { name: session.profile.name, email: session.profile.email, picture: session.profile.picture }
+            : null,
+          name: role === 'barber' ? world.barberName : world.customer,
           paid: w.paid,
           stamps: stampBalance(w),
           referrals: w.referrals,

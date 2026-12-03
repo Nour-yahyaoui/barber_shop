@@ -161,6 +161,26 @@ export default function BarberApp() {
         'Invitation reçue · démo : le parrainage sera validé après votre première séance payée.',
       );
     }
+    const auth = url.searchParams.get('auth');
+    if (auth) {
+      if (auth === 'ok') setToast('Bienvenue ! Votre compte Google est connecté.');
+      else {
+        const reason = url.searchParams.get('reason') || '';
+        setError(
+          {
+            state: 'La session de connexion a expiré. Réessayez.',
+            cancelled: 'Connexion Google annulée.',
+            exchange: 'Google n’a pas validé la connexion. Réessayez.',
+            verify: 'La réponse de Google n’a pas pu être vérifiée. Réessayez.',
+            unverified: 'Votre adresse e-mail Google n’est pas vérifiée.',
+            disabled: 'La connexion Google n’est pas encore configurée.',
+          }[reason] || 'La connexion Google a échoué. Réessayez.',
+        );
+      }
+      url.searchParams.delete('auth');
+      url.searchParams.delete('reason');
+      window.history.replaceState({}, '', url.pathname + (url.search || ''));
+    }
   }, [loadCatalog, refresh]);
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -228,6 +248,14 @@ export default function BarberApp() {
     setTime(shop.next);
     setDate(nextDate());
     open(state ? 'booking' : 'login');
+  }
+  async function logout() {
+    await action(async () => {
+      await api('/auth/logout', {});
+      setState(null);
+      setTab('discover');
+      setToast(s('Vous êtes déconnecté.', 'تم تسجيل الخروج.'));
+    });
   }
   async function login(role: 'customer' | 'barber') {
     bookingPage.current = 1;
@@ -477,7 +505,7 @@ export default function BarberApp() {
                 onClick={() => navigate('profile')}
                 aria-label={s('Mon profil', 'حسابي')}
               >
-                {barber ? 'K' : 'Y'}
+                {(state.profile?.name || (barber ? 'K' : 'Y')).slice(0, 1).toUpperCase()}
                 <span className="avatar-online" />
               </button>
             ) : (
@@ -494,20 +522,32 @@ export default function BarberApp() {
           <div className="session-ribbon">
             <span>
               <span className="live-dot" />
-              {t(
-                `Mode démo ${barber ? 'barbier' : 'client'} · session privée · aucune donnée réelle`,
-                `عرض تجريبي ${barber ? 'للحلّاق' : 'للعميل'} · بيانات غير حقيقية`,
-              )}
+              {state.profile
+                ? t(
+                    `Connecté avec Google · ${state.profile.name}`,
+                    `متصل عبر Google · ${state.profile.name}`,
+                  )
+                : t(
+                    `Mode démo ${barber ? 'barbier' : 'client'} · session privée · aucune donnée réelle`,
+                    `عرض تجريبي ${barber ? 'للحلّاق' : 'للعميل'} · بيانات غير حقيقية`,
+                  )}
             </span>
-            <button
-              onClick={() => {
-                setSelected(null);
-                open('login');
-              }}
-            >
-              {t('Changer de rôle', 'تبديل الدور')}
-              <Icon name="right" size={13} />
-            </button>
+            {state.profile ? (
+              <button className="ribbon-logout" onClick={() => logout()}>
+                {t('Se déconnecter', 'تسجيل الخروج')}
+                <Icon name="right" size={13} />
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  setSelected(null);
+                  open('login');
+                }}
+              >
+                {t('Changer de rôle', 'تبديل الدور')}
+                <Icon name="right" size={13} />
+              </button>
+            )}
           </div>
         )}
         {tab === 'discover' && (
@@ -1558,16 +1598,10 @@ export default function BarberApp() {
               <button
                 className="google-button"
                 disabled={loadingGoogle || busy}
-                onClick={async () => {
+                onClick={() => {
                   setLoadingGoogle(true);
                   setError('');
-                  try {
-                    await api('/auth/google');
-                  } catch (e) {
-                    setError(e instanceof Error ? e.message : 'Google indisponible');
-                  } finally {
-                    setLoadingGoogle(false);
-                  }
+                  window.location.assign('/api/auth/google/start');
                 }}
               >
                 <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
@@ -1595,8 +1629,8 @@ export default function BarberApp() {
               </button>
               <p className="oauth-note">
                 {t(
-                  'Google en cours de configuration pour la pré-release.',
-                  'جارٍ إعداد Google للنسخة التجريبية.',
+                  'Connexion sécurisée par Google. Aucun mot de passe à retenir.',
+                  'تسجيل دخول آمن عبر Google. بدون كلمة مرور.',
                 )}
               </p>
               <div className="or-divider">
