@@ -38,7 +38,7 @@ export type Shop = {
   address: string;
   rating: number;
   reviews: number;
-  price: number;
+  price?: number;  // kept in the database, never sent to the browser
   minutes: number;
   category: string;
   image: string;
@@ -53,7 +53,7 @@ export type Booking = {
   date: string;
   time: string;
   minutes: number;
-  price: number;
+  price?: number;  // kept in the database, never sent to the browser
   status: string;
   rating?: number;
   paid: boolean;
