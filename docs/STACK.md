@@ -66,9 +66,14 @@ both apps and CI checks them together.
 - **Domain logic stays pure.** `src/domain.ts` contains the booking state machine,
   stamp balance, referral and reward rules as functions over a `World` value. It has no
   HTTP, no database and no clock of its own — that is what `tests/domain.test.ts` exercises.
-- **Sessions.** A 256-bit random cookie maps to a server-held session; the token is
-  HMAC-SHA256 signed with `SESSION_SECRET` (falling back to the Google client secret).
-  Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` when `COOKIE_SECURE=true`.
+- **Sessions.** Google accounts get a signed, self-contained cookie (subject, role,
+  name, expiry) verified with HMAC-SHA256 from `SESSION_SECRET` (falling back to the
+  Google client secret) — no server-side session store, so a cold start or a new
+  deployment never logs anyone out. Demo guests keep the random-cookie map.
+  Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on https.
+- **Persistence.** A signed-in user's world (bookings, stamps, referrals, rewards) is
+  written to `barber.worlds` as JSONB after every mutation and reloaded on the next
+  instance, so an agenda survives redeploys. Demo worlds stay in memory.
 - **Guard rails.** Mutations must be JSON, same-origin (`Sec-Fetch-Site`) and carry the
   `X-Barber-Client: web` header; responses are `no-store` + `nosniff`; a per-IP bucket
   allows 240 requests per minute; expired worlds and sessions are swept every minute.
@@ -90,6 +95,9 @@ both apps and CI checks them together.
 | `bookings` | The agenda; integer **millimes** because TND has three decimals |
 | `referrals`, `rewards`, `loyalty_events` | Gift-a-friend and the 10th-cut reward, with unique credit sources |
 | `reviews` | Ratings tied to a completed booking |
+
+Two runtime tables are created on first use: `barber.users` (Google identity) and
+`barber.worlds` (one JSONB snapshot per signed-in subject).
 
 The schema uses UUID identifiers, composite tenant foreign keys, bounded text columns and
 row-level-security policies. The API already opens a `pg` `Pool` from `DATABASE_URL`
@@ -134,8 +142,10 @@ is unset, so no `.env` file is required to start.
 
 ## Known gaps
 
-1. **Runtime state is still in memory.** Bookings, stamps and referrals live in the
-   `worlds` map; the Neon schema exists and is connected but not yet the store of record.
+1. **The normalized schema is not the store of record yet.** Signed-in users persist
+   to `barber.worlds` (JSONB), which survives deploys but is not queried by SQL yet;
+   demo guests remain ephemeral. Moving bookings into `barber.bookings` /
+   `loyalty_events` is the remaining step toward the schema in `db/001_schema.sql`.
 2. **Google sign-in is wired but not live.** `/api/auth/google` returns 503 until real
    client credentials and a published consent screen are in place; visitors use the
    role picker instead.

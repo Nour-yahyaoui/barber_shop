@@ -34,6 +34,7 @@ const sessions = new Map<string, Session>();
 const attempts = new Map<string, { count: number; reset: number }>();
 const accountUploads = new Map<string, { id: string; url: string; kind: 'logo' | 'work'; createdAt: string }[]>();
 const MAX_UPLOADS_PER_ACCOUNT = 10;
+const WORLD_TTL = 7 * 86400000;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const OAUTH_ENABLED = Boolean(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
@@ -122,6 +123,13 @@ function ensureIdentityTable(): Promise<boolean> {
              display_name text NOT NULL CHECK (length(display_name) BETWEEN 1 AND 100)
            )`,
         );
+        await pool.query(
+          `CREATE TABLE IF NOT EXISTS barber.worlds (
+             subject text PRIMARY KEY,
+             data jsonb NOT NULL,
+             updated_at timestamptz NOT NULL DEFAULT now()
+           )`,
+        );
         return true;
       } catch (error) {
         console.error('schema bootstrap failed', error instanceof Error ? error.message : 'unknown');
@@ -130,6 +138,35 @@ function ensureIdentityTable(): Promise<boolean> {
       }
     })();
   return schemaReady;
+}
+
+async function loadWorld(subject: string): Promise<World | null> {
+  if (!pool || !(await ensureIdentityTable())) return null;
+  try {
+    const { rows } = await pool.query<{ data: World }>(
+      'SELECT data FROM barber.worlds WHERE subject = $1',
+      [subject],
+    );
+    const stored = rows[0]?.data;
+    if (!stored) return null;
+    return { ...stored, expires: Date.now() + WORLD_TTL };
+  } catch (error) {
+    console.error('world load failed', error instanceof Error ? error.message : 'unknown');
+    return null;
+  }
+}
+
+async function saveWorld(subject: string, world: World): Promise<void> {
+  if (!pool || !(await ensureIdentityTable())) return;
+  try {
+    await pool.query(
+      `INSERT INTO barber.worlds (subject, data, updated_at) VALUES ($1, $2::jsonb, now())
+       ON CONFLICT (subject) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+      [subject, JSON.stringify(world)],
+    );
+  } catch (error) {
+    console.error('world save failed', error instanceof Error ? error.message : 'unknown');
+  }
 }
 
 /** Persist the Google identity in Neon when the database is reachable. */
@@ -251,15 +288,27 @@ async function finishGoogleAuth(req: Request, res: Response) {
   }
   world.customer = profile.name;
 
-  const token = randomBytes(32).toString('base64url');
-  sessions.set(token, { worldId: worldKey, role, expires: world.expires, profile });
-  res.cookie('barber_demo', token, {
+  if (worlds.size < 5000) worlds.set(worldKey, world);
+  world.expires = Date.now() + WORLD_TTL;
+  await saveWorld(subject, world);
+
+  // Signed, self-contained session: survives deploys and cold starts.
+  const sessionToken = signToken({
+    sub: subject,
+    role,
+    name: profile.name,
+    email: profile.email,
+    picture: profile.picture,
+    exp: Math.floor(Date.now() / 1000) + 7 * 86400,
+  });
+  res.cookie('barber_session', sessionToken, {
     httpOnly: true,
     sameSite: 'lax',
     secure: secureCookies(req),
-    maxAge: 86400000,
+    maxAge: WORLD_TTL,
     path: '/',
   });
+  res.clearCookie('barber_demo', { path: '/' });
   return res.redirect(302, '/?auth=ok');
 }
 
@@ -294,21 +343,57 @@ class ApiController {
       else if (++attempt.count > 240)
         throw new DomainError(429, 'Une petite pause ? Réessayez dans une minute.');
       const token = req.headers.cookie?.match(/(?:^|;\s*)barber_demo=([A-Za-z0-9_-]+)/)?.[1];
-      const session = token ? sessions.get(token) : undefined;
-      const world =
+      const signedToken = req.headers.cookie?.match(
+        /(?:^|;\s*)barber_session=([A-Za-z0-9_.-]+)/,
+      )?.[1];
+      const claims = signedToken ? verifyToken(signedToken) : null;
+      const signedSession =
+        claims &&
+        typeof claims.sub === 'string' &&
+        typeof claims.role === 'string' &&
+        Number(claims.exp ?? 0) * 1000 > Date.now()
+          ? ({
+              worldId: `google:${claims.sub}`,
+              role: claims.role === 'barber' ? 'barber' : 'customer',
+              expires: Number(claims.exp) * 1000,
+              profile: {
+                provider: 'google',
+                subject: String(claims.sub),
+                name: String(claims.name ?? 'Client'),
+                email: String(claims.email ?? ''),
+                picture: String(claims.picture ?? ''),
+                userId: null,
+              },
+            } as Session)
+          : undefined;
+      const session = signedSession || (token ? sessions.get(token) : undefined);
+      let world =
         session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
+      if (session?.profile && (!world || world.expires < Date.now())) {
+        world = (await loadWorld(session.profile.subject)) || userWorld(session.profile);
+        world.customer = session.profile.name;
+        world.expires = Date.now() + WORLD_TTL;
+        if (worlds.size < 5000) worlds.set(session.worldId, world);
+      }
+      const persist = async () => {
+        if (!session?.profile || !world) return;
+        world.expires = Date.now() + WORLD_TTL;
+        await saveWorld(session.profile.subject, world);
+      };
       if (path === '/health' && req.method === 'GET') {
         let database = pool ? 'unreachable' : 'memory';
         let identityTable = false;
+        let worldTable = false;
         if (pool) {
           try {
             await pool.query('SELECT 1');
             database = 'postgres';
             identityTable = await ensureIdentityTable();
-            const { rows } = await pool.query<{ present: string | null }>(
-              "SELECT to_regclass('barber.users')::text AS present",
+            const { rows } = await pool.query<{ users: string | null; worlds: string | null }>(
+              "SELECT to_regclass('barber.users')::text AS users, to_regclass('barber.worlds')::text AS worlds",
             );
-            identityTable = identityTable && Boolean(rows[0]?.present);
+            identityTable = identityTable && Boolean(rows[0]?.users);
+            worldTable = Boolean(rows[0]?.worlds);
           } catch (error) {
             console.error('database ping failed', error instanceof Error ? error.message : 'unknown');
           }
@@ -318,6 +403,7 @@ class ApiController {
           oauth: OAUTH_ENABLED ? 'google' : 'disabled',
           persistence: database,
           identityTable,
+          worldTable,
         });
       }
       if (path === '/catalog' && req.method === 'GET')
@@ -351,6 +437,7 @@ class ApiController {
       if (path === '/auth/logout' && req.method === 'POST') {
         if (token) sessions.delete(token);
         res.clearCookie('barber_demo', { path: '/' });
+        res.clearCookie('barber_session', { path: '/' });
         return res.json({ ok: true });
       }
       if (!session || !world) throw new DomainError(401, 'Connectez-vous ou continuez en démo.');
@@ -385,32 +472,46 @@ class ApiController {
       }
       if (path === '/bookings' && req.method === 'POST') {
         if (role !== 'customer') throw new DomainError(403, 'Réservé aux clients.');
-        return res.status(201).json(book(w, req.body));
+        const created = book(w, req.body);
+        await persist();
+        return res.status(201).json(created);
       }
       const match = path.match(/^\/bookings\/([a-z0-9-]+)\/(accept|complete|cancel|rate)$/);
       if (match && req.method === 'POST') {
         if (match[2] === 'rate') {
           if (role !== 'customer') throw new DomainError(403, 'Réservé au client de la séance.');
-          return res.json(rate(w, match[1], req.body.rating));
+          const rated = rate(w, match[1], req.body.rating);
+          await persist();
+          return res.json(rated);
         }
-        return res.json(transition(w, role, match[1], match[2]));
+        const changed = transition(w, role, match[1], match[2]);
+        await persist();
+        return res.json(changed);
       }
       if (path === '/demo/subscription' && req.method === 'POST') {
         if (role !== 'barber') throw new DomainError(403, 'Réservé à la démo barbier.');
         if (typeof req.body.paid !== 'boolean') throw new DomainError(400, 'État invalide.');
         w.paid = req.body.paid;
-        return res.json({ paid: w.paid, demo: true });
+        await persist();
+        return res.json({ paid: w.paid, demo: !session.profile });
       }
-      if (path === '/demo/referral-completed' && req.method === 'POST')
-        return res.json(referral(w, role));
+      if (path === '/demo/referral-completed' && req.method === 'POST') {
+        const result = referral(w, role);
+        await persist();
+        return res.json(result);
+      }
       if (path === '/rewards/issue' && req.method === 'POST') {
         if (role !== 'customer') throw new DomainError(403, 'Réservé au client.');
-        return res.json(issueReward(w));
+        const reward = issueReward(w);
+        await persist();
+        return res.json(reward);
       }
       if (path === '/rewards/redeem' && req.method === 'POST') {
         if (typeof req.body.token !== 'string' || req.body.token.length > 100)
           throw new DomainError(400, 'QR invalide.');
-        return res.json(redeem(w, role, req.body.token));
+        const redeemed = redeem(w, role, req.body.token);
+        await persist();
+        return res.json(redeemed);
       }
       if (path === '/uploads' && req.method === 'GET') {
         const items = accountUploads.get(w.id) || [];
