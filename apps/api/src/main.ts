@@ -586,10 +586,12 @@ class ApiController {
           w.bookings = await loadShopBookingsById(db, ownerShop.id);
         const page = Math.max(1, Number(req.query.page) || 1),
           limit = 20;
+        // An owner sees the rows of the salon they opened, not the seeded atelier.
+        const ownShopId = ownerShop?.id ?? 'atelier';
         const visible =
           role === 'barber'
             ? w.paid
-              ? w.bookings.filter((b) => b.shopId === 'atelier')
+              ? w.bookings.filter((b) => b.shopId === ownShopId)
               : []
             : w.bookings.filter((b) => b.customer === w.customer);
         return res.json({
