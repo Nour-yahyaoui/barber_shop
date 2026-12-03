@@ -4,9 +4,13 @@ import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import {
   type Db,
+  createShop,
   ensureSchema,
+  findShopByOwner,
+  listShops,
   loadBookings,
   loadShopBookings,
+  loadShopBookingsById,
   saveBookings,
   upsertUser,
 } from '../apps/api/src/store';
@@ -108,4 +112,67 @@ test('the barber agenda sees every customer of the shop', async () => {
   const agenda = await loadShopBookings(db, 'atelier');
   assert.equal(agenda.length, 2);
   assert.deepEqual(agenda.map((row) => row.customer).sort(), ['Amine Test', 'Sami']);
+});
+
+test('an owner can create a salon and it is linked to them', async () => {
+  const { db, customerId } = await seed();
+  const shop = await createShop(db, customerId, {
+    id: randomUUID(),
+    name: 'Barbier de la Médina',
+    address: '4 rue Sidi Boumendil, Tunis',
+    area: 'Centre-ville',
+  });
+
+  assert.equal(shop.name, 'Barbier de la Médina');
+  assert.equal(shop.slug, 'barbier-de-la-medina');
+  assert.equal(shop.area, 'Centre-ville');
+
+  const owned = await findShopByOwner(db, customerId);
+  assert.equal(owned?.id, shop.id);
+
+  const all = (await listShops(db)).map((row) => row.slug);
+  assert.ok(all.includes('barbier-de-la-medina'));
+});
+
+test('a salon created from the dashboard can be booked', async () => {
+  const { db, customerId } = await seed();
+  const shop = await createShop(db, customerId, {
+    id: randomUUID(),
+    name: 'Le Barbier du Lac',
+    address: '2 rue du Lac, Tunis',
+    area: 'Les Berges du Lac',
+  });
+
+  const bookingId = randomUUID();
+  await saveBookings(db, customerId, [
+    booking({ id: bookingId, shopId: shop.id, date: '2026-12-07', time: '10:00' }),
+  ]);
+
+  const [stored] = await loadBookings(db, customerId);
+  assert.equal(stored.id, bookingId);
+  assert.equal(stored.shopId, shop.id, 'the salon uuid is kept as the booking shop');
+
+  const agenda = await loadShopBookingsById(db, shop.id);
+  assert.equal(agenda.length, 1);
+  assert.equal(agenda[0].shopId, shop.id);
+});
+
+test('two owners cannot grab the same salon slug', async () => {
+  const { db, customerId } = await seed();
+  const other = await upsertUser(db, randomUUID(), 'google-second', 'Sami');
+  assert.ok(other);
+  const first = await createShop(db, customerId, {
+    id: randomUUID(),
+    name: 'Maison Chic',
+    address: '1 avenue de Paris, Tunis',
+    area: 'Tunis',
+  });
+  const second = await createShop(db, other, {
+    id: randomUUID(),
+    name: 'Maison Chic',
+    address: '9 rue de Rome, Tunis',
+    area: 'Tunis',
+  });
+  assert.equal(first.slug, 'maison-chic');
+  assert.equal(second.slug, 'maison-chic-2');
 });

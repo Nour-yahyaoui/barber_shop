@@ -71,6 +71,12 @@ both apps and CI checks them together.
   Google client secret) — no server-side session store, so a cold start or a new
   deployment never logs anyone out. Demo guests keep the random-cookie map.
   Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on https.
+- **Owner-created salons.** `POST /api/shops` (Google-signed accounts only) inserts a
+  row in `barber.shops`, links the owner through `barber.memberships`, seeds the three
+  services and returns the shop. The salon then shows up in `GET /api/catalog`, has its
+  own `/salons/<slug>` page, and its bookings land in the owner's agenda.
+- **No prices in the product.** Prices stay in the data model for later work, but the
+  UI shows durations and the wording *prix au salon* instead of amounts.
 - **Persistence.** Bookings are rows in `barber.bookings` (stable UUIDs for the three
   catalog shops, seeded with their price list). Stamps, referrals and rewards live in a
   per-user `barber.worlds` snapshot. Both are written after every mutation and reloaded

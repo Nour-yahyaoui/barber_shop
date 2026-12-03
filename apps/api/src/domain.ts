@@ -97,8 +97,12 @@ export function authorize(role: Role, wanted: Role, w: World, paid = false) {
   if (paid && !w.paid)
     throw new DomainError(402, 'Votre espace est verrouillé. Un abonnement actif est nécessaire.');
 }
-export function book(w: World, input: Record<string, unknown>): Booking {
-  const shop = shops.find((s) => s.id === input.shopId),
+export function book(
+  w: World,
+  input: Record<string, unknown>,
+  catalog: typeof shops = shops,
+): Booking {
+  const shop = catalog.find((s) => s.id === input.shopId),
     service = services.find((s) => s.id === input.service);
   if (
     !shop ||

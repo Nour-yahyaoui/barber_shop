@@ -8,10 +8,16 @@ import { put } from '@vercel/blob';
 import { shops, services } from './catalog';
 import {
   type Db,
+  createShop,
   ensureSchema,
+  findShopByOwner,
   findUser,
+  isUuid,
+  listShops,
+  SHOP_IDS,
   loadBookings,
   loadShopBookings,
+  loadShopBookingsById,
   loadWorldSnapshot,
   saveBookings,
   saveWorldSnapshot,
@@ -168,11 +174,42 @@ async function resolveUserId(profile: Profile): Promise<string | null> {
   }
 }
 
+/** Static catalog + salons opened from the dashboard. */
+async function fullCatalog() {
+  if (!db || !(await ensureSchemaOnce())) return shops;
+  try {
+    const rows = await listShops(db);
+    const known = new Set(shops.map((shop) => shop.slug));
+    const dynamic = rows
+      .filter((row) => !known.has(row.slug))
+      .map((row) => ({
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        area: row.area || 'Tunis',
+        address: row.address,
+        rating: 5,
+        reviews: 0,
+        price: 0,
+        minutes: 30,
+        category: 'signature',
+        image: '/images/barber-studio.webp',
+        tagline: 'Nouveau salon',
+        color: '#d6a67f',
+        next: '14:00',
+      }));
+    return [...shops, ...dynamic];
+  } catch (error) {
+    console.error('catalog merge failed', error instanceof Error ? error.message : 'unknown');
+    return shops;
+  }
+}
+
 async function loadWorld(
   subject: string,
   userId: string | null,
   customerName: string,
-  shopSlug?: string,
+  shopIdOrSlug?: string,
 ): Promise<World | null> {
   if (!db || !(await ensureSchemaOnce())) return null;
   try {
@@ -184,8 +221,9 @@ async function loadWorld(
       const stored = await loadBookings(db, userId);
       world.bookings = stored.map((booking) => ({ ...booking, customer: customerName }));
     }
-    if (shopSlug) {
-      const agenda = await loadShopBookings(db, shopSlug);
+    if (shopIdOrSlug) {
+      const shopId = SHOP_IDS[shopIdOrSlug] || (isUuid(shopIdOrSlug) ? shopIdOrSlug : '');
+      const agenda = shopId ? await loadShopBookingsById(db, shopId) : [];
       const mine = new Set(world.bookings.map((booking) => booking.id));
       world.bookings = [...world.bookings, ...agenda.filter((booking) => !mine.has(booking.id))];
     }
@@ -412,7 +450,9 @@ class ApiController {
             session.profile.subject,
             session.profile.userId,
             session.profile.name,
-            session.role === 'barber' ? 'atelier' : undefined,
+            session.role === 'barber'
+              ? ((await findShopByOwner(db!, session.profile!.userId!))?.id ?? 'atelier')
+              : undefined,
           )) || userWorld(session.profile);
         world.customer = session.profile.name;
         world.expires = Date.now() + WORLD_TTL;
@@ -457,7 +497,7 @@ class ApiController {
         });
       }
       if (path === '/catalog' && req.method === 'GET')
-        return res.json({ shops, services, demo: true });
+        return res.json({ shops: await fullCatalog(), services });
       if ((path === '/auth/google' || path === '/auth/google/start') && req.method === 'GET')
         return startGoogleAuth(req, res);
       if (path === '/auth/google/callback' && req.method === 'GET')
@@ -490,10 +530,60 @@ class ApiController {
         res.clearCookie('barber_session', { path: '/' });
         return res.json({ ok: true });
       }
+      if (path === '/shops' && req.method === 'POST') {
+        if (!session?.profile)
+          throw new DomainError(
+            403,
+            'Connectez-vous avec Google pour ouvrir votre salon.',
+          );
+        const userId = session.profile.userId;
+        if (!userId || !db)
+          throw new DomainError(503, 'La base de données est indisponible. Réessayez.');
+        const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+        const address = typeof req.body.address === 'string' ? req.body.address.trim() : '';
+        const area = typeof req.body.area === 'string' ? req.body.area.trim() : '';
+        if (name.length < 2 || name.length > 100)
+          throw new DomainError(400, 'Indiquez le nom de votre salon (2 à 100 caractères).');
+        if (address.length < 5 || address.length > 200)
+          throw new DomainError(400, 'Indiquez une adresse complète.');
+        if (area.length < 2 || area.length > 60)
+          throw new DomainError(400, 'Indiquez votre quartier.');
+        const existing = await findShopByOwner(db, userId);
+        if (existing) throw new DomainError(409, 'Vous avez déjà un salon.');
+        const shop = await createShop(db, userId, { id: randomUUID(), name, address, area });
+        // Opening a salon makes this account a barber for the rest of the session.
+        const upgraded = signToken({
+          sub: session.profile.subject,
+          role: 'barber',
+          uid: userId,
+          name: session.profile.name,
+          email: session.profile.email,
+          picture: session.profile.picture,
+          exp: Math.floor(Date.now() / 1000) + 7 * 86400,
+        });
+        res.cookie('barber_session', upgraded, {
+          httpOnly: true,
+          sameSite: 'lax',
+          secure: secureCookies(req),
+          maxAge: WORLD_TTL,
+          path: '/',
+        });
+        return res.status(201).json({ shop });
+      }
       if (!session || !world) throw new DomainError(401, 'Connectez-vous ou continuez en démo.');
       const w = world,
         role = session.role;
+      let ownerShop = null;
+      if (role === 'barber' && session.profile?.userId && db && (await ensureSchemaOnce())) {
+        try {
+          ownerShop = await findShopByOwner(db, session.profile.userId);
+        } catch (error) {
+          console.error('shop lookup failed', error instanceof Error ? error.message : 'unknown');
+        }
+      }
       if (path === '/state' && req.method === 'GET') {
+        if (role === 'barber' && ownerShop && db)
+          w.bookings = await loadShopBookingsById(db, ownerShop.id);
         const page = Math.max(1, Number(req.query.page) || 1),
           limit = 20;
         const visible =
@@ -509,7 +599,16 @@ class ApiController {
           profile: session.profile
             ? { name: session.profile.name, email: session.profile.email, picture: session.profile.picture }
             : null,
-          name: role === 'barber' ? world.barberName : world.customer,
+          name: role === 'barber' ? (ownerShop?.name ?? world.barberName) : world.customer,
+          shop: ownerShop
+            ? {
+                id: ownerShop.id,
+                slug: ownerShop.slug,
+                name: ownerShop.name,
+                address: ownerShop.address,
+                area: ownerShop.area || 'Tunis',
+              }
+            : null,
           paid: w.paid,
           stamps: stampBalance(w),
           referrals: w.referrals,
@@ -522,7 +621,7 @@ class ApiController {
       }
       if (path === '/bookings' && req.method === 'POST') {
         if (role !== 'customer') throw new DomainError(403, 'Réservé aux clients.');
-        const created = book(w, req.body);
+        const created = book(w, req.body, await fullCatalog());
         await persist();
         return res.status(201).json(created);
       }
