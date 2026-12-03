@@ -1,0 +1,104 @@
+import { notFound } from 'next/navigation';
+import Link from 'next/link';
+import type { Metadata } from 'next';
+import { shops, services } from '../../../../api/src/catalog';
+import { Icon } from '@/components/icons';
+export async function generateMetadata({
+  params,
+}: {
+  params: Promise<{ slug: string }>;
+}): Promise<Metadata> {
+  const { slug } = await params;
+  const shop = shops.find((s) => s.slug === slug);
+  return {
+    title: shop ? `${shop.name} · ${shop.area}` : 'Salon introuvable',
+    description: shop
+      ? `${shop.name} à ${shop.area}. Découvrez les services et réservez votre créneau. Page de démonstration, établissement fictif.`
+      : undefined,
+    robots: { index: false, follow: false },
+  };
+}
+export default async function Salon({ params }: { params: Promise<{ slug: string }> }) {
+  const { slug } = await params;
+  const shop = shops.find((s) => s.slug === slug);
+  if (!shop) notFound();
+  return (
+    <main className="salon-detail">
+      <Link className="brand" href="/">
+        <img src="/brand/mark.svg" width="36" height="36" alt="" />
+        <span>
+          barber<span className="brand-dot">.</span>
+        </span>
+      </Link>
+      <Link className="text-button" href="/">
+        ← Tous les salons
+      </Link>
+      <div className="detail-image">
+        <img src={shop.image} alt={`Illustration du salon ${shop.name}`} />
+        <span className="demo-tag">ÉTABLISSEMENT FICTIF · DÉMONSTRATION</span>
+      </div>
+      <div className="detail-grid">
+        <div>
+          <span className="eyebrow">VOTRE PROCHAIN BON MOMENT</span>
+          <h1>{shop.name}</h1>
+          <p className="detail-tagline">{shop.tagline}</p>
+          <p className="detail-address">
+            <Icon name="pin" size={17} />
+            {shop.address}
+          </p>
+          <section className="detail-services">
+            <h2>La carte du salon.</h2>
+            {services.map((service) => (
+              <div key={service.id}>
+                <span>
+                  <strong>{service.name}</strong>
+                  <small>{service.minutes} minutes</small>
+                </span>
+                <strong>{shop.price + service.extra} DT</strong>
+              </div>
+            ))}
+          </section>
+        </div>
+        <aside>
+          <h2>Un fauteuil pour vous.</h2>
+          <p>Choisissez votre rituel et un créneau. Le reste, c’est un bon moment.</p>
+          <Link className="button primary full" href={`/?shop=${shop.slug}`}>
+            Réserver mon rendez-vous <Icon name="right" size={16} />
+          </Link>
+          <p className="small-note">
+            <Icon name="gift" size={16} />9 séances payées, votre 10e coupe offerte.
+          </p>
+          <p className="small-note">
+            Toutes les adresses, notes et disponibilités de cette pré-release sont illustratives.
+            Aucun paiement n’est demandé.
+          </p>
+        </aside>
+      </div>
+      <div className="detail-faq">
+        <h2>Avant de vous installer.</h2>
+        <details>
+          <summary>Comment réserver ?</summary>
+          <p>
+            Choisissez un service, puis un jour et un horaire. Continuez en démo client et
+            confirmez. Votre barbier peut ensuite accepter votre demande dans sa démo.
+          </p>
+        </details>
+        <details>
+          <summary>Comment fonctionne la coupe offerte ?</summary>
+          <p>
+            Neuf tampons validés par le barbier débloquent un QR cadeau à usage unique. Chaque
+            séance payée ou premier parrainage confirmé rapporte un tampon. La carte est propre à ce
+            salon.
+          </p>
+        </details>
+        <details>
+          <summary>Dois-je payer en ligne ?</summary>
+          <p>
+            Non. Les prestations se règlent au salon. Dans cette pré-release, toutes les actions
+            sont simulées : aucun paiement ni vraie réservation.
+          </p>
+        </details>
+      </div>
+    </main>
+  );
+}
