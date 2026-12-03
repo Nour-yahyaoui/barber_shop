@@ -28,6 +28,10 @@ export type World = {
   id: string;
   expires: number;
   paid: boolean;
+  /** Name shown for the signed-in customer (Google profile or demo identity). */
+  customer: string;
+  /** Name shown for the salon side. */
+  barberName: string;
   stamps: number;
   bookings: Booking[];
   referrals: number;
@@ -47,6 +51,8 @@ export function makeWorld(): World {
     id: randomUUID(),
     expires: Date.now() + 86400000,
     paid: true,
+    customer: 'Yassine',
+    barberName: 'Karim',
     stamps: 4,
     referrals: 0,
     referralAwarded: false,
@@ -142,7 +148,7 @@ export function book(w: World, input: Record<string, unknown>): Booking {
   )
     throw new DomainError(409, 'Ce créneau vient d’être réservé. Essayez un autre horaire.');
   if (
-    w.bookings.filter((b) => b.customer === 'Yassine' && ['pending', 'accepted'].includes(b.status))
+    w.bookings.filter((b) => b.customer === w.customer && ['pending', 'accepted'].includes(b.status))
       .length >= 3
   )
     throw new DomainError(409, 'Vous avez déjà trois rendez-vous en cours.');
@@ -151,7 +157,7 @@ export function book(w: World, input: Record<string, unknown>): Booking {
   const b: Booking = {
     id: randomUUID(),
     shopId: shop.id,
-    customer: 'Yassine',
+    customer: w.customer,
     service: service.id,
     date,
     time,
@@ -173,7 +179,7 @@ export function transition(w: World, role: Role, id: string, action: string) {
   const b = w.bookings.find((x) => x.id === id);
   if (!b) throw new DomainError(404, 'Rendez-vous introuvable.');
   if (action === 'cancel') {
-    if (role !== 'customer' || b.customer !== 'Yassine')
+    if (role !== 'customer' || b.customer !== w.customer)
       throw new DomainError(403, 'Ce rendez-vous ne vous appartient pas.');
     if (!['pending', 'accepted'].includes(b.status))
       throw new DomainError(409, 'Ce rendez-vous ne peut plus être annulé.');
@@ -186,7 +192,7 @@ export function transition(w: World, role: Role, id: string, action: string) {
     else if (action === 'complete' && b.status === 'accepted') {
       b.status = 'completed';
       b.paid = true;
-      if (b.customer === 'Yassine' && !b.free) w.stamps++;
+      if (b.customer === w.customer && !b.free) w.stamps++;
       log(w, 'Séance payée confirmée · tampon attribué une seule fois');
     } else
       throw new DomainError(
@@ -197,7 +203,7 @@ export function transition(w: World, role: Role, id: string, action: string) {
   return b;
 }
 export function rate(w: World, id: string, value: unknown) {
-  const b = w.bookings.find((x) => x.id === id && x.customer === 'Yassine');
+  const b = w.bookings.find((x) => x.id === id && x.customer === w.customer);
   if (!b) throw new DomainError(404, 'Séance introuvable.');
   if (b.status !== 'completed' || b.rating)
     throw new DomainError(409, 'Seule une séance terminée et non notée peut être évaluée.');
