@@ -595,6 +595,18 @@ export default function BarberApp() {
                       </button>
                     </div>
                   </div>
+                  <span className="hero-photo-label">
+                    <Icon name="pin" size={12} />
+                    La Marsa, Tunis
+                  </span>
+                  <div className="floating-note">
+                    <span className="note-star">✳</span>
+                    <span>
+                      {t('Bonne coupe.', 'قصّة مميزة.')}
+                      <br />
+                      <strong>{t('Bonne journée.', 'يوم أجمل.')}</strong>
+                    </span>
+                  </div>
                 </section>
                 <div id="services-showcase" className="barber-services-row" style={{ marginTop: 18 }}>
                   <div>
@@ -634,18 +646,6 @@ export default function BarberApp() {
                     <small>{t('À partir de 30 TND', 'ابتداءً من 30 د.ت')}</small>
                   </div>
                 </div>
-                      La Marsa, Tunis
-                    </span>
-                    <div className="floating-note">
-                      <span className="note-star">✳</span>
-                      <span>
-                        {t('Bonne coupe.', 'قصّة مميزة.')}
-                        <br />
-                        <strong>{t('Bonne journée.', 'يوم أجمل.')}</strong>
-                      </span>
-                    </div>
-                  </div>
-                </section>
                 <div className="benefits">
                   <span>
                     <Icon name="calendar" size={16} />
