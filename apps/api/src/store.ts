@@ -1,0 +1,292 @@
+import type { Booking, World } from './domain';
+import { shops as catalogShops, services as catalogServices } from './catalog';
+
+/** Minimal surface shared by a `pg` Pool and PGlite in tests. */
+export type QueryFn = <T = Record<string, unknown>>(
+  sql: string,
+  params?: unknown[],
+) => Promise<{ rows: T[] }>;
+
+export type Db = {
+  query: QueryFn;
+  transaction?: <T>(fn: (query: QueryFn) => Promise<T>) => Promise<T>;
+};
+
+/** Stable UUIDs so a catalog id always maps to the same row in Postgres. */
+export const SHOP_IDS: Record<string, string> = {
+  atelier: '0f0f0f0f-0000-4000-8000-000000000001',
+  maison: '0f0f0f0f-0000-4000-8000-000000000002',
+  coin: '0f0f0f0f-0000-4000-8000-000000000003',
+};
+export const SHOP_IDS_BY_UUID: Record<string, string> = Object.fromEntries(
+  Object.entries(SHOP_IDS).map(([slug, uuid]) => [uuid, slug]),
+);
+
+/** service.id is a smallint in the schema; the catalog uses strings. */
+export const SERVICE_IDS: Record<string, number> = { cut: 1, beard: 2, combo: 3 };
+export const SERVICE_IDS_BY_NUMBER: Record<number, string> = Object.fromEntries(
+  Object.entries(SERVICE_IDS).map(([id, number]) => [number, id]),
+);
+
+const STATUS_TO_CODE: Record<Booking['status'], number> = {
+  pending: 0,
+  accepted: 1,
+  completed: 2,
+  cancelled: 3,
+};
+const CODE_TO_STATUS: Record<number, Booking['status']> = {
+  0: 'pending',
+  1: 'accepted',
+  2: 'completed',
+  3: 'cancelled',
+};
+
+const dateFormat = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Africa/Tunis',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const timeFormat = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Africa/Tunis',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+/** Tunisia has been on UTC+1 without DST since 2009. */
+export function startsAt(date: string, time: string): string {
+  return `${date}T${time}:00+01:00`;
+}
+
+/** Idempotent DDL: the runtime tables this app actually needs. */
+export async function ensureSchema(db: Db): Promise<void> {
+  await db.query('CREATE SCHEMA IF NOT EXISTS barber');
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.users (
+       id uuid PRIMARY KEY,
+       google_subject text NOT NULL UNIQUE,
+       display_name text NOT NULL CHECK (length(display_name) BETWEEN 1 AND 100)
+     )`,
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.shops (
+       id uuid PRIMARY KEY,
+       slug text NOT NULL UNIQUE,
+       name text NOT NULL,
+       address text NOT NULL,
+       subscribed_until timestamptz
+     )`,
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.services (
+       shop_id uuid NOT NULL REFERENCES barber.shops(id),
+       id smallint NOT NULL,
+       name text NOT NULL,
+       minutes smallint NOT NULL,
+       price_millimes integer NOT NULL,
+       PRIMARY KEY (shop_id, id)
+     )`,
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.bookings (
+       id uuid NOT NULL,
+       shop_id uuid NOT NULL REFERENCES barber.shops(id),
+       customer_id uuid NOT NULL REFERENCES barber.users(id),
+       service_id smallint NOT NULL,
+       starts_at timestamptz NOT NULL,
+       minutes smallint NOT NULL,
+       price_millimes integer NOT NULL,
+       status smallint NOT NULL DEFAULT 0,
+       PRIMARY KEY (shop_id, id),
+       FOREIGN KEY (shop_id, service_id) REFERENCES barber.services(shop_id, id)
+     )`,
+  );
+  await db.query(
+    'CREATE INDEX IF NOT EXISTS bookings_customer_idx ON barber.bookings (customer_id, starts_at DESC)',
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.worlds (
+       subject text PRIMARY KEY,
+       data jsonb NOT NULL,
+       updated_at timestamptz NOT NULL DEFAULT now()
+     )`,
+  );
+
+  for (const shop of catalogShops) {
+    await db.query(
+      `INSERT INTO barber.shops (id, slug, name, address)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, address = EXCLUDED.address`,
+      [SHOP_IDS[shop.id], shop.slug, shop.name, shop.address],
+    );
+  }
+  for (const shop of catalogShops) {
+    for (const service of catalogServices) {
+      await db.query(
+        `INSERT INTO barber.services (shop_id, id, name, minutes, price_millimes)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (shop_id, id) DO UPDATE SET
+           name = EXCLUDED.name, minutes = EXCLUDED.minutes, price_millimes = EXCLUDED.price_millimes`,
+        [
+          SHOP_IDS[shop.id],
+          SERVICE_IDS[service.id],
+          service.name,
+          service.minutes,
+          (shop.price + service.extra) * 1000,
+        ],
+      );
+    }
+  }
+}
+
+/** Insert-or-update the Google identity and return its uuid. */
+export async function upsertUser(
+  db: Db,
+  id: string,
+  subject: string,
+  displayName: string,
+): Promise<string | null> {
+  const { rows } = await db.query<{ id: string }>(
+    `INSERT INTO barber.users (id, google_subject, display_name)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (google_subject) DO UPDATE SET display_name = EXCLUDED.display_name
+     RETURNING id`,
+    [id, subject, displayName.slice(0, 100)],
+  );
+  return rows[0]?.id ?? null;
+}
+
+export async function findUser(db: Db, subject: string): Promise<string | null> {
+  const { rows } = await db.query<{ id: string }>(
+    'SELECT id FROM barber.users WHERE google_subject = $1',
+    [subject],
+  );
+  return rows[0]?.id ?? null;
+}
+
+/** Write the agenda of one customer, replacing whatever was stored for them. */
+export async function saveBookings(
+  db: Db,
+  customerId: string,
+  bookings: Booking[],
+): Promise<void> {
+  const shopUuids = Object.values(SHOP_IDS);
+  const run = async (query: QueryFn) => {
+    const kept = bookings
+      .filter((b) => SHOP_IDS[b.shopId] && SERVICE_IDS[b.service])
+      .map((b) => b.id);
+    await query(
+      'DELETE FROM barber.bookings WHERE customer_id = $1 AND shop_id = ANY($2::uuid[]) AND NOT (id = ANY($3::uuid[]))',
+      [customerId, shopUuids, kept],
+    );
+    for (const booking of bookings) {
+      const shopId = SHOP_IDS[booking.shopId];
+      const serviceId = SERVICE_IDS[booking.service];
+      if (!shopId || !serviceId) continue;
+      await query(
+        `INSERT INTO barber.bookings
+           (id, shop_id, customer_id, service_id, starts_at, minutes, price_millimes, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (shop_id, id) DO UPDATE SET
+           starts_at = EXCLUDED.starts_at,
+           minutes = EXCLUDED.minutes,
+           price_millimes = EXCLUDED.price_millimes,
+           status = EXCLUDED.status`,
+        [
+          booking.id,
+          shopId,
+          customerId,
+          serviceId,
+          startsAt(booking.date, booking.time),
+          booking.minutes,
+          Math.round(booking.price * 1000),
+          STATUS_TO_CODE[booking.status] ?? 0,
+        ],
+      );
+    }
+  };
+  if (db.transaction) await db.transaction(run);
+  else await run(db.query);
+}
+
+type BookingRow = {
+  id: string;
+  shop_id: string;
+  service_id: number;
+  starts_at: Date | string;
+  minutes: number;
+  price_millimes: number;
+  status: number;
+};
+
+export async function loadBookings(db: Db, customerId: string): Promise<Booking[]> {
+  const { rows } = await db.query<BookingRow>(
+    `SELECT id, shop_id, service_id, starts_at, minutes, price_millimes, status
+     FROM barber.bookings WHERE customer_id = $1 ORDER BY starts_at DESC`,
+    [customerId],
+  );
+  return rows.map((row) => {
+    const at = row.starts_at instanceof Date ? row.starts_at : new Date(row.starts_at);
+    const shopId = SHOP_IDS_BY_UUID[row.shop_id] ?? row.shop_id;
+    const service = SERVICE_IDS_BY_NUMBER[row.service_id] ?? 'cut';
+    return {
+      id: row.id,
+      shopId,
+      customer: '',
+      service,
+      date: dateFormat.format(at),
+      time: timeFormat.format(at),
+      minutes: row.minutes,
+      price: Math.round(row.price_millimes / 1000),
+      status: CODE_TO_STATUS[row.status] ?? 'pending',
+      paid: (CODE_TO_STATUS[row.status] ?? 'pending') === 'completed',
+      free: false,
+    } satisfies Booking;
+  });
+}
+
+/** Bookings written by other customers at our shops — used by the barber agenda. */
+export async function loadShopBookings(db: Db, shopSlug: string): Promise<Booking[]> {
+  const shopId = SHOP_IDS[shopSlug];
+  if (!shopId) return [];
+  const { rows } = await db.query<BookingRow & { display_name: string }>(
+    `SELECT b.id, b.shop_id, b.service_id, b.starts_at, b.minutes, b.price_millimes, b.status,
+            u.display_name
+     FROM barber.bookings b JOIN barber.users u ON u.id = b.customer_id
+     WHERE b.shop_id = $1 ORDER BY b.starts_at DESC`,
+    [shopId],
+  );
+  return rows.map((row) => {
+    const at = row.starts_at instanceof Date ? row.starts_at : new Date(row.starts_at);
+    return {
+      id: row.id,
+      shopId: shopSlug,
+      customer: row.display_name,
+      service: SERVICE_IDS_BY_NUMBER[row.service_id] ?? 'cut',
+      date: dateFormat.format(at),
+      time: timeFormat.format(at),
+      minutes: row.minutes,
+      price: Math.round(row.price_millimes / 1000),
+      status: CODE_TO_STATUS[row.status] ?? 'pending',
+      paid: (CODE_TO_STATUS[row.status] ?? 'pending') === 'completed',
+      free: false,
+    } satisfies Booking;
+  });
+}
+
+export async function saveWorldSnapshot(db: Db, subject: string, world: World): Promise<void> {
+  await db.query(
+    `INSERT INTO barber.worlds (subject, data, updated_at) VALUES ($1, $2::jsonb, now())
+     ON CONFLICT (subject) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
+    [subject, JSON.stringify({ ...world, bookings: [] })],
+  );
+}
+
+export async function loadWorldSnapshot(db: Db, subject: string): Promise<World | null> {
+  const { rows } = await db.query<{ data: World }>(
+    'SELECT data FROM barber.worlds WHERE subject = $1',
+    [subject],
+  );
+  return rows[0]?.data ?? null;
+}

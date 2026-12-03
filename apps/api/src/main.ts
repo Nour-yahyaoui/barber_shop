@@ -7,6 +7,18 @@ import { Pool } from 'pg';
 import { put } from '@vercel/blob';
 import { shops, services } from './catalog';
 import {
+  type Db,
+  ensureSchema,
+  findUser,
+  loadBookings,
+  loadShopBookings,
+  loadWorldSnapshot,
+  saveBookings,
+  saveWorldSnapshot,
+  upsertUser,
+} from './store';
+import {
+  Booking,
   DomainError,
   World,
   Role,
@@ -109,82 +121,107 @@ function userWorld(profile: Profile): World {
 
 let schemaReady: Promise<boolean> | null = null;
 
-/** Create the identity table on first use; the full schema lives in db/001_schema.sql. */
-function ensureIdentityTable(): Promise<boolean> {
-  if (!pool) return Promise.resolve(false);
+const db: Db | null = pool
+  ? {
+      query: (sql, params) => pool.query(sql, params) as never,
+      transaction: async (fn) => {
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const result = await fn((sql, params) => client.query(sql, params) as never);
+          await client.query('COMMIT');
+          return result;
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        } finally {
+          client.release();
+        }
+      },
+    }
+  : null;
+
+/** Create the runtime schema on first use; the full draft lives in db/001_schema.sql. */
+function ensureSchemaOnce(): Promise<boolean> {
+  if (!db) return Promise.resolve(false);
   if (!schemaReady)
-    schemaReady = (async () => {
-      try {
-        await pool.query('CREATE SCHEMA IF NOT EXISTS barber');
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS barber.users (
-             id uuid PRIMARY KEY,
-             google_subject text NOT NULL UNIQUE,
-             display_name text NOT NULL CHECK (length(display_name) BETWEEN 1 AND 100)
-           )`,
-        );
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS barber.worlds (
-             subject text PRIMARY KEY,
-             data jsonb NOT NULL,
-             updated_at timestamptz NOT NULL DEFAULT now()
-           )`,
-        );
-        return true;
-      } catch (error) {
+    schemaReady = ensureSchema(db)
+      .then(() => true)
+      .catch((error: unknown) => {
         console.error('schema bootstrap failed', error instanceof Error ? error.message : 'unknown');
         schemaReady = null;
         return false;
-      }
-    })();
+      });
   return schemaReady;
 }
 
-async function loadWorld(subject: string): Promise<World | null> {
-  if (!pool || !(await ensureIdentityTable())) return null;
+async function resolveUserId(profile: Profile): Promise<string | null> {
+  if (!db || !(await ensureSchemaOnce())) return null;
   try {
-    const { rows } = await pool.query<{ data: World }>(
-      'SELECT data FROM barber.worlds WHERE subject = $1',
-      [subject],
+    return (
+      (await findUser(db, profile.subject)) ||
+      (await upsertUser(db, randomUUID(), profile.subject, profile.name))
     );
-    const stored = rows[0]?.data;
-    if (!stored) return null;
-    return { ...stored, expires: Date.now() + WORLD_TTL };
+  } catch (error) {
+    console.error('user upsert failed', error instanceof Error ? error.message : 'unknown');
+    return null;
+  }
+}
+
+async function loadWorld(
+  subject: string,
+  userId: string | null,
+  customerName: string,
+  shopSlug?: string,
+): Promise<World | null> {
+  if (!db || !(await ensureSchemaOnce())) return null;
+  try {
+    const snapshot = await loadWorldSnapshot(db, subject);
+    const world = snapshot ? { ...snapshot } : userWorld({ name: customerName } as Profile);
+    world.customer = customerName;
+    world.expires = Date.now() + WORLD_TTL;
+    if (userId) {
+      const stored = await loadBookings(db, userId);
+      world.bookings = stored.map((booking) => ({ ...booking, customer: customerName }));
+    }
+    if (shopSlug) {
+      const agenda = await loadShopBookings(db, shopSlug);
+      const mine = new Set(world.bookings.map((booking) => booking.id));
+      world.bookings = [...world.bookings, ...agenda.filter((booking) => !mine.has(booking.id))];
+    }
+    return world;
   } catch (error) {
     console.error('world load failed', error instanceof Error ? error.message : 'unknown');
     return null;
   }
 }
 
-async function saveWorld(subject: string, world: World): Promise<void> {
-  if (!pool || !(await ensureIdentityTable())) return;
+async function saveWorld(
+  subject: string,
+  world: World,
+  userId: string | null,
+  persistBookings: boolean,
+): Promise<void> {
+  if (!db || !(await ensureSchemaOnce())) return;
   try {
-    await pool.query(
-      `INSERT INTO barber.worlds (subject, data, updated_at) VALUES ($1, $2::jsonb, now())
-       ON CONFLICT (subject) DO UPDATE SET data = EXCLUDED.data, updated_at = now()`,
-      [subject, JSON.stringify(world)],
-    );
+    await saveWorldSnapshot(db, subject, world);
+    if (persistBookings && userId) await saveBookings(db, userId, world.bookings);
   } catch (error) {
     console.error('world save failed', error instanceof Error ? error.message : 'unknown');
   }
 }
 
-/** Persist the Google identity in Neon when the database is reachable. */
-async function persistProfile(profile: Profile): Promise<string | null> {
-  if (!pool) return null;
-  if (!(await ensureIdentityTable())) return null;
+/** Barber actions touch bookings that belong to other users, so they are updated by id. */
+async function setBookingStatus(bookingId: string, status: Booking['status']): Promise<void> {
+  if (!db || !(await ensureSchemaOnce())) return;
+  const code = { pending: 0, accepted: 1, completed: 2, cancelled: 3 }[status];
   try {
-    const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO barber.users (id, google_subject, display_name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (google_subject) DO UPDATE SET display_name = EXCLUDED.display_name
-       RETURNING id`,
-      [randomUUID(), profile.subject, profile.name.slice(0, 100)],
+    await db.query(
+      'UPDATE barber.bookings SET status = $2 WHERE id = $1 AND status <> $2',
+      [bookingId, code],
     );
-    return rows[0]?.id ?? null;
   } catch (error) {
-    console.error('profile upsert failed', error instanceof Error ? error.message : 'unknown');
-    return null;
+    console.error('booking status update failed', error instanceof Error ? error.message : 'unknown');
   }
 }
 
@@ -277,25 +314,23 @@ async function finishGoogleAuth(req: Request, res: Response) {
     picture: String(claims.picture ?? ''),
     userId: null,
   };
-  profile.userId = await persistProfile(profile);
+  profile.userId = await resolveUserId(profile);
 
   const role: Role = BARBER_EMAILS.has(email) ? 'barber' : 'customer';
   const worldKey = `google:${subject}`;
-  let world = worlds.get(worldKey);
-  if (!world || world.expires < Date.now()) {
-    world = userWorld(profile);
-    worlds.set(worldKey, world);
-  }
+  const world =
+    (await loadWorld(subject, profile.userId, profile.name, role === 'barber' ? 'atelier' : undefined)) ||
+    userWorld(profile);
   world.customer = profile.name;
-
-  if (worlds.size < 5000) worlds.set(worldKey, world);
   world.expires = Date.now() + WORLD_TTL;
-  await saveWorld(subject, world);
+  if (worlds.size < 5000) worlds.set(worldKey, world);
+  await saveWorld(subject, world, profile.userId, role === 'customer');
 
   // Signed, self-contained session: survives deploys and cold starts.
   const sessionToken = signToken({
     sub: subject,
     role,
+    uid: profile.userId ?? '',
     name: profile.name,
     email: profile.email,
     picture: profile.picture,
@@ -362,15 +397,23 @@ class ApiController {
                 name: String(claims.name ?? 'Client'),
                 email: String(claims.email ?? ''),
                 picture: String(claims.picture ?? ''),
-                userId: null,
+                userId: typeof claims.uid === 'string' && claims.uid ? claims.uid : null,
               },
             } as Session)
           : undefined;
       const session = signedSession || (token ? sessions.get(token) : undefined);
       let world =
         session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
+      if (session?.profile && !session.profile.userId && pool)
+        session.profile.userId = await resolveUserId(session.profile);
       if (session?.profile && (!world || world.expires < Date.now())) {
-        world = (await loadWorld(session.profile.subject)) || userWorld(session.profile);
+        world =
+          (await loadWorld(
+            session.profile.subject,
+            session.profile.userId,
+            session.profile.name,
+            session.role === 'barber' ? 'atelier' : undefined,
+          )) || userWorld(session.profile);
         world.customer = session.profile.name;
         world.expires = Date.now() + WORLD_TTL;
         if (worlds.size < 5000) worlds.set(session.worldId, world);
@@ -378,22 +421,28 @@ class ApiController {
       const persist = async () => {
         if (!session?.profile || !world) return;
         world.expires = Date.now() + WORLD_TTL;
-        await saveWorld(session.profile.subject, world);
+        await saveWorld(session.profile.subject, world, session.profile.userId, session.role === 'customer');
       };
       if (path === '/health' && req.method === 'GET') {
         let database = pool ? 'unreachable' : 'memory';
         let identityTable = false;
         let worldTable = false;
+        let bookingTable = false;
         if (pool) {
           try {
             await pool.query('SELECT 1');
             database = 'postgres';
-            identityTable = await ensureIdentityTable();
-            const { rows } = await pool.query<{ users: string | null; worlds: string | null }>(
-              "SELECT to_regclass('barber.users')::text AS users, to_regclass('barber.worlds')::text AS worlds",
+            const ready = await ensureSchemaOnce();
+            const { rows } = await pool.query<{
+              users: string | null;
+              worlds: string | null;
+              bookings: string | null;
+            }>(
+              "SELECT to_regclass('barber.users')::text AS users, to_regclass('barber.worlds')::text AS worlds, to_regclass('barber.bookings')::text AS bookings",
             );
-            identityTable = identityTable && Boolean(rows[0]?.users);
+            identityTable = ready && Boolean(rows[0]?.users);
             worldTable = Boolean(rows[0]?.worlds);
+            bookingTable = Boolean(rows[0]?.bookings);
           } catch (error) {
             console.error('database ping failed', error instanceof Error ? error.message : 'unknown');
           }
@@ -404,6 +453,7 @@ class ApiController {
           persistence: database,
           identityTable,
           worldTable,
+          bookingTable,
         });
       }
       if (path === '/catalog' && req.method === 'GET')
@@ -485,6 +535,7 @@ class ApiController {
           return res.json(rated);
         }
         const changed = transition(w, role, match[1], match[2]);
+        if (role === 'barber') await setBookingStatus(changed.id, changed.status);
         await persist();
         return res.json(changed);
       }

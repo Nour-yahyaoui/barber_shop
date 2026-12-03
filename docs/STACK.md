@@ -71,9 +71,11 @@ both apps and CI checks them together.
   Google client secret) — no server-side session store, so a cold start or a new
   deployment never logs anyone out. Demo guests keep the random-cookie map.
   Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on https.
-- **Persistence.** A signed-in user's world (bookings, stamps, referrals, rewards) is
-  written to `barber.worlds` as JSONB after every mutation and reloaded on the next
-  instance, so an agenda survives redeploys. Demo worlds stay in memory.
+- **Persistence.** Bookings are rows in `barber.bookings` (stable UUIDs for the three
+  catalog shops, seeded with their price list). Stamps, referrals and rewards live in a
+  per-user `barber.worlds` snapshot. Both are written after every mutation and reloaded
+  on the next instance, so an agenda survives redeploys. Demo guests stay in memory.
+  The barber's agenda reads every customer's rows for the shop.
 - **Guard rails.** Mutations must be JSON, same-origin (`Sec-Fetch-Site`) and carry the
   `X-Barber-Client: web` header; responses are `no-store` + `nosniff`; a per-IP bucket
   allows 240 requests per minute; expired worlds and sessions are swept every minute.
@@ -96,8 +98,9 @@ both apps and CI checks them together.
 | `referrals`, `rewards`, `loyalty_events` | Gift-a-friend and the 10th-cut reward, with unique credit sources |
 | `reviews` | Ratings tied to a completed booking |
 
-Two runtime tables are created on first use: `barber.users` (Google identity) and
-`barber.worlds` (one JSONB snapshot per signed-in subject).
+The runtime creates what it needs on first use — `barber.users`, `barber.shops`,
+`barber.services`, `barber.bookings` and `barber.worlds` — and seeds the shops and
+services from the catalog with fixed UUIDs, so a catalog id always maps to one row.
 
 The schema uses UUID identifiers, composite tenant foreign keys, bounded text columns and
 row-level-security policies. The API already opens a `pg` `Pool` from `DATABASE_URL`
@@ -142,13 +145,13 @@ is unset, so no `.env` file is required to start.
 
 ## Known gaps
 
-1. **The normalized schema is not the store of record yet.** Signed-in users persist
-   to `barber.worlds` (JSONB), which survives deploys but is not queried by SQL yet;
-   demo guests remain ephemeral. Moving bookings into `barber.bookings` /
-   `loyalty_events` is the remaining step toward the schema in `db/001_schema.sql`.
-2. **Google sign-in is wired but not live.** `/api/auth/google` returns 503 until real
-   client credentials and a published consent screen are in place; visitors use the
-   role picker instead.
-3. **Role switching is a demo affordance.** The barber/customer switch is kept for
-   reviewing both sides of the product; a production build would gate it behind a
-   membership.
+1. **Loyalty is still a snapshot.** Stamps, referrals and rewards live in
+   `barber.worlds` rather than `barber.loyalty_events` / `referrals` / `rewards`, so
+   they are durable but not yet queryable per event. Bookings are already normalized.
+2. **Row-level security is not applied.** `db/001_schema.sql` ships RLS policies; the
+   runtime tables are created without them, so tenant isolation rests on the API
+   filtering by the signed-in subject.
+3. **The barber side is an allowlist.** `BARBER_EMAILS` decides who gets the barber
+   agenda; there is no salon-onboarding flow yet.
+4. **Observer mode remains.** The demo role picker is kept for reviewing both sides of
+   the product without an account.
