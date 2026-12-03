@@ -10,20 +10,62 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { slug } = await params;
   const shop = shops.find((s) => s.slug === slug);
+  if (!shop) {
+    return { title: 'Salon introuvable | barber.' };
+  }
+  const title = `${shop.name} · ${shop.area} | barber.`;
+  const description = `${shop.name} à ${shop.area} (${shop.address}). ${shop.tagline} Réservez votre coupe ou barbe en ligne sur barber.`;
   return {
-    title: shop ? `${shop.name} · ${shop.area}` : 'Salon introuvable',
-    description: shop
-      ? `${shop.name} à ${shop.area}. Découvrez les services et réservez votre créneau. Page de démonstration, établissement fictif.`
-      : undefined,
-    robots: { index: false, follow: false },
+    title,
+    description,
+    alternates: { canonical: `/salons/${shop.slug}` },
+    openGraph: {
+      title,
+      description,
+      siteName: 'barber.',
+      type: 'website',
+      url: `/salons/${shop.slug}`,
+      images: [{ url: shop.image, alt: `${shop.name} — logo` }],
+    },
+    twitter: {
+      card: 'summary_large_image',
+      title,
+      description,
+      images: [shop.image],
+    },
+    robots: { index: true, follow: true },
   };
 }
 export default async function Salon({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
   const shop = shops.find((s) => s.slug === slug);
   if (!shop) notFound();
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'HairSalon',
+    name: shop.name,
+    description: `${shop.tagline} — ${shop.area}`,
+    image: shop.image,
+    url: `https://barber-web-alpha-pixel-projects.vercel.app/salons/${shop.slug}`,
+    address: {
+      '@type': 'PostalAddress',
+      streetAddress: shop.address,
+      addressLocality: shop.area,
+      addressCountry: 'TN',
+    },
+    priceRange: `${shop.price} DT`,
+    isPartOf: {
+      '@type': 'WebSite',
+      name: 'barber.',
+      url: 'https://barber-web-alpha-pixel-projects.vercel.app',
+    },
+  };
   return (
     <main className="salon-detail">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      />
       <Link className="brand" href="/">
         <img src="/brand/mark.svg" width="36" height="36" alt="" />
         <span>
