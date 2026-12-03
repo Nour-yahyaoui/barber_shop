@@ -1,0 +1,7 @@
+.git
+node_modules
+.cache
+.arena
+.env*
+apps/*/.next
+apps/*/dist

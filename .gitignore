@@ -3,3 +3,12 @@ data/db.json
 data/*.tmp
 .DS_Store
 .vercel
+
+.next/
+.env
+.env.*
+!.env.example
+dist/
+*.tsbuildinfo
+.cache/
+.arena/

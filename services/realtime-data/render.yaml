@@ -1,0 +1,10 @@
+# Review and deploy manually; no deployment was performed by this change.
+services:
+  - type: web
+    name: barber-realtime-data
+    runtime: docker
+    rootDir: services/realtime-data
+    healthCheckPath: /realtime-data/health
+    envVars:
+      - key: REALTIME_INTERNAL_SECRET
+        generateValue: true
