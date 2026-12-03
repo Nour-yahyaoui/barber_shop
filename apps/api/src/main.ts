@@ -106,9 +106,36 @@ function userWorld(profile: Profile): World {
   return world;
 }
 
+let schemaReady: Promise<boolean> | null = null;
+
+/** Create the identity table on first use; the full schema lives in db/001_schema.sql. */
+function ensureIdentityTable(): Promise<boolean> {
+  if (!pool) return Promise.resolve(false);
+  if (!schemaReady)
+    schemaReady = (async () => {
+      try {
+        await pool.query('CREATE SCHEMA IF NOT EXISTS barber');
+        await pool.query(
+          `CREATE TABLE IF NOT EXISTS barber.users (
+             id uuid PRIMARY KEY,
+             google_subject text NOT NULL UNIQUE,
+             display_name text NOT NULL CHECK (length(display_name) BETWEEN 1 AND 100)
+           )`,
+        );
+        return true;
+      } catch (error) {
+        console.error('schema bootstrap failed', error instanceof Error ? error.message : 'unknown');
+        schemaReady = null;
+        return false;
+      }
+    })();
+  return schemaReady;
+}
+
 /** Persist the Google identity in Neon when the database is reachable. */
 async function persistProfile(profile: Profile): Promise<string | null> {
   if (!pool) return null;
+  if (!(await ensureIdentityTable())) return null;
   try {
     const { rows } = await pool.query<{ id: string }>(
       `INSERT INTO barber.users (id, google_subject, display_name)
@@ -272,15 +299,26 @@ class ApiController {
         session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
       if (path === '/health' && req.method === 'GET') {
         let database = pool ? 'unreachable' : 'memory';
+        let identityTable = false;
         if (pool) {
           try {
             await pool.query('SELECT 1');
             database = 'postgres';
+            identityTable = await ensureIdentityTable();
+            const { rows } = await pool.query<{ present: string | null }>(
+              "SELECT to_regclass('barber.users')::text AS present",
+            );
+            identityTable = identityTable && Boolean(rows[0]?.present);
           } catch (error) {
             console.error('database ping failed', error instanceof Error ? error.message : 'unknown');
           }
         }
-        return res.json({ ok: true, oauth: OAUTH_ENABLED ? 'google' : 'disabled', persistence: database });
+        return res.json({
+          ok: true,
+          oauth: OAUTH_ENABLED ? 'google' : 'disabled',
+          persistence: database,
+          identityTable,
+        });
       }
       if (path === '/catalog' && req.method === 'GET')
         return res.json({ shops, services, demo: true });
