@@ -1,0 +1,144 @@
+# The stack behind Barber TN
+
+Two Vercel projects over one npm-workspace monorepo: a **Next.js** storefront and a
+**NestJS** API, with **Neon Postgres** provisioned for persistence and **Vercel Blob**
+for barber-uploaded photos. This page explains what each layer is, why it was chosen,
+and what is still missing.
+
+```
+browser ──▶ barber-tn.vercel.app (Next.js, apps/web)
+                 │  /api/* rewrite (server side)
+                 ▼
+            barber-api-xi.vercel.app (NestJS on Vercel Functions, apps/api)
+                 │                                   │
+                 ▼                                   ▼
+            Neon Postgres (db/001_schema.sql)   Vercel Blob (photos)
+```
+
+## At a glance
+
+| Layer | Technology | Why this one |
+| :--- | :--- | :--- |
+| Frontend | Next.js 16 (App Router) + React 19 + TypeScript 5.9 | Server rendering for SEO on `/salons/[slug]`, instant static shell for the app page, one deploy target |
+| Styling | Hand-written CSS in `apps/web/app/globals.css` | No build step and no utility-class churn; the design is a small, fixed set of tokens and components |
+| Fonts | `@fontsource` DM Sans, DM Serif Display, Noto Sans Arabic | Self-hosted, so no third-party request and Arabic renders with the right glyphs |
+| Backend | NestJS 11 on Express 5, exported as a Vercel Function | Decorators and modules give structure; the same code runs on a laptop and as a serverless handler |
+| Database | Neon serverless Postgres | Branchable Postgres with pooled connections — fits Vercel's short-lived functions |
+| Files | Vercel Blob (`@vercel/blob`) | No bucket to administer; uploads stay inside the deployment's own account |
+| Hosting | Vercel (two projects, one repo) | GitHub-to-production builds, per-project environment variables, free TLS |
+
+## Repository layout
+
+```
+apps/web        Next.js storefront (root directory of the barber-web project)
+apps/api        NestJS API (root directory of the barber-api project)
+db              Neon schema and migrations
+docs            architecture, release gates, this page
+scripts         dev runner and Playwright smoke scripts
+tests           domain tests (node:test)
+```
+
+npm workspaces (`apps/*`) keep a single lockfile, so `npm ci` at the root installs
+both apps and CI checks them together.
+
+## Frontend — `apps/web`
+
+- **App Router.** `/` is a client shell (`components/barber-app.tsx`) that holds the
+  booking, loyalty and barber flows; `/salons/[slug]` is a server-rendered page so each
+  salon has its own title, description and `HairSalon` JSON-LD for search engines.
+- **`sitemap.ts` / `robots.ts`** generate `/sitemap.xml` and `/robots.txt` from
+  `NEXT_PUBLIC_SITE_URL`, so the canonical host lives in one environment variable.
+- **Bilingual by construction.** A `Bidi` component wraps every string; `t(fr, ar)`
+  picks the locale and isolates direction, and the page flips to RTL for Arabic.
+  Attributes that cannot hold a component (such as `alt` and `aria-label`) go through
+  `s(fr, ar)`, which returns the plain string.
+- **QR codes** are produced in the browser with `qrcode` and read back with `jsqr`
+  (camera scan for the barber), so no server round-trip is needed to validate a stamp.
+- **`/api/*` rewrite.** `next.config.ts` proxies every API call to
+  `API_INTERNAL_URL`. The browser only ever talks to `barber-tn.vercel.app`, which is
+  what keeps cookies `SameSite` and avoids CORS entirely.
+
+## Backend — `apps/api`
+
+- **One controller, explicit routes.** `ApiController` implements a single `@All('*path')`
+  handler and dispatches on `req.path`, so adding an endpoint never means touching the
+  module wiring. Unknown paths return a 404 JSON error rather than an HTML page.
+- **Domain logic stays pure.** `src/domain.ts` contains the booking state machine,
+  stamp balance, referral and reward rules as functions over a `World` value. It has no
+  HTTP, no database and no clock of its own — that is what `tests/domain.test.ts` exercises.
+- **Sessions.** A 256-bit random cookie maps to a server-held session; the token is
+  HMAC-SHA256 signed with `SESSION_SECRET` (falling back to the Google client secret).
+  Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` when `COOKIE_SECURE=true`.
+- **Guard rails.** Mutations must be JSON, same-origin (`Sec-Fetch-Site`) and carry the
+  `X-Barber-Client: web` header; responses are `no-store` + `nosniff`; a per-IP bucket
+  allows 240 requests per minute; expired worlds and sessions are swept every minute.
+- **Local and serverless from the same source.** `src/main.ts` boots an HTTP server on
+  `API_PORT` (4000) unless `VERCEL` is set; `api/index.ts` caches the Nest application
+  between invocations and hands it to the platform. `vercel.json` rewrites everything
+  to that entrypoint.
+
+## Data — Neon Postgres
+
+`db/001_schema.sql` defines a dedicated `barber` schema:
+
+| Table | Purpose |
+| :--- | :--- |
+| `shops` | Salon profile, address, geo, opening hours |
+| `users` | Customer and barber identities (Google subject for linking) |
+| `memberships` | Who belongs to which shop, with a role |
+| `services` | Per-shop price list |
+| `bookings` | The agenda; integer **millimes** because TND has three decimals |
+| `referrals`, `rewards`, `loyalty_events` | Gift-a-friend and the 10th-cut reward, with unique credit sources |
+| `reviews` | Ratings tied to a completed booking |
+
+The schema uses UUID identifiers, composite tenant foreign keys, bounded text columns and
+row-level-security policies. The API already opens a `pg` `Pool` from `DATABASE_URL`
+(`apps/api/src/main.ts`), so moving state out of memory is a matter of replacing the
+`World` store with queries — not of changing the transport.
+
+## Environment variables
+
+| Project | Variable | Purpose |
+| :--- | :--- | :--- |
+| `barber-web` | `API_INTERNAL_URL` | Where `/api/*` is proxied (see the note below) |
+| `barber-web` | `NEXT_PUBLIC_SITE_URL` | Canonical URL for `sitemap.xml`, `robots.txt` and JSON-LD |
+| `barber-api` | `DATABASE_URL` | Neon connection string (`sslmode=require`) |
+| `barber-api` | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth client; the secret doubles as the session HMAC key |
+| `barber-api` | `SESSION_SECRET` | Optional dedicated signing key |
+| `barber-api` | `BLOB_READ_WRITE_TOKEN` | Vercel Blob uploads |
+| `barber-api` | `COOKIE_SECURE`, `DEMO_ENABLED`, `ALLOW_DEMO` | Cookie hardening and demo-mode switches |
+
+> **Deployment Protection caveat.** Both projects use the
+> `all_except_custom_domains` protection setting, which means the auto-generated
+> `barber-api-alpha-pixel-projects.vercel.app` alias answers with a redirect to
+> `vercel.com/sso-api` (and therefore a CORS failure in the browser). The project's own
+> domain — `https://barber-api-xi.vercel.app` — is exempt, so `API_INTERNAL_URL` must
+> point there. Reusing the deployment alias breaks every API call.
+
+## Local development
+
+```
+npm ci
+npm run dev            # API on :4000, web on :3000, web proxies /api to 127.0.0.1:4000
+```
+
+`apps/web/next.config.ts` falls back to `http://127.0.0.1:4000` when `API_INTERNAL_URL`
+is unset, so no `.env` file is required to start.
+
+## Quality gates
+
+`.github/workflows/checks.yml` runs on every push and pull request: `npm ci`,
+`npm run typecheck` (both apps), `npm test` (`node:test` via `tsx`, 17 domain tests) and
+`npm run build`. Optional browser scripts (`npm run test:api`, `test:browser`,
+`test:a11y`) drive Playwright against a running stack.
+
+## Known gaps
+
+1. **Runtime state is still in memory.** Bookings, stamps and referrals live in the
+   `worlds` map; the Neon schema exists and is connected but not yet the store of record.
+2. **Google sign-in is wired but not live.** `/api/auth/google` returns 503 until real
+   client credentials and a published consent screen are in place; visitors use the
+   role picker instead.
+3. **Role switching is a demo affordance.** The barber/customer switch is kept for
+   reviewing both sides of the product; a production build would gate it behind a
+   membership.
