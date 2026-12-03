@@ -2,7 +2,8 @@ import 'reflect-metadata';
 import { Module, Controller, All, Req, Res } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { Request, Response } from 'express';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID, createHmac } from 'node:crypto';
+import { Pool } from 'pg';
 import { shops, services } from './catalog';
 import {
   DomainError,
@@ -20,6 +21,30 @@ import {
 const worlds = new Map<string, World>();
 const sessions = new Map<string, { worldId: string; role: Role; expires: number }>();
 const attempts = new Map<string, { count: number; reset: number }>();
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL })
+  : null;
+const isProd = process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO !== 'true';
+const sessionSecret =
+  process.env.SESSION_SECRET || process.env.GOOGLE_CLIENT_SECRET || randomBytes(32).toString('hex');
+
+function signToken(payload: Record<string, unknown>): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = createHmac('sha256', sessionSecret).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyToken(token: string): Record<string, unknown> | null {
+  const [data, sig] = token.split('.');
+  if (!data || !sig) return null;
+  const expected = createHmac('sha256', sessionSecret).update(data).digest('base64url');
+  if (sig !== expected) return null;
+  try {
+    return JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) if (s.expires < now) sessions.delete(id);
