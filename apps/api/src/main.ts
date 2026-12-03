@@ -86,11 +86,6 @@ function googleRedirectUri(req: Request): string {
   return `${publicBaseUrl(req)}/api/auth/google/callback`;
 }
 
-function cookieValue(req: Request, name: string): string | undefined {
-  const pattern = new RegExp(`(?:^|;\\s*)${name}=([A-Za-z0-9_-]+)`);
-  return req.headers.cookie?.match(pattern)?.[1];
-}
-
 function secureCookies(req: Request): boolean {
   const configured = process.env.COOKIE_SECURE;
   if (configured === 'true') return true;
@@ -132,8 +127,11 @@ async function persistProfile(profile: Profile): Promise<string | null> {
 function startGoogleAuth(req: Request, res: Response) {
   if (!OAUTH_ENABLED)
     throw new DomainError(503, 'Connexion Google indisponible : identifiants OAuth manquants.');
-  const state = randomBytes(24).toString('base64url');
-  res.cookie('barber_oauth', state, {
+  const issued = Date.now().toString(36);
+  const nonce = randomBytes(16).toString('base64url');
+  const signature = createHmac('sha256', sessionSecret).update(`${issued}.${nonce}`).digest('base64url');
+  const state = `${issued}.${nonce}.${signature}`;
+  res.cookie('barber_oauth', nonce, {
     httpOnly: true,
     sameSite: 'lax',
     secure: secureCookies(req),
@@ -154,9 +152,13 @@ function startGoogleAuth(req: Request, res: Response) {
 async function finishGoogleAuth(req: Request, res: Response) {
   const fail = (reason: string) => res.redirect(302, `/?auth=error&reason=${reason}`);
   if (!OAUTH_ENABLED) return fail('disabled');
-  const expectedState = cookieValue(req, 'barber_oauth');
   const state = typeof req.query.state === 'string' ? req.query.state : '';
-  if (!expectedState || !state || expectedState !== state) return fail('state');
+  const [issued, nonce, signature] = state.split('.');
+  const expected = issued && nonce
+    ? createHmac('sha256', sessionSecret).update(`${issued}.${nonce}`).digest('base64url')
+    : '';
+  const age = issued ? Date.now() - parseInt(issued, 36) : Number.POSITIVE_INFINITY;
+  if (!signature || signature !== expected || !(age >= 0 && age < 600000)) return fail('state');
   res.clearCookie('barber_oauth', { path: '/' });
   if (typeof req.query.error === 'string') return fail('cancelled');
   const code = typeof req.query.code === 'string' ? req.query.code : '';
@@ -268,12 +270,18 @@ class ApiController {
       const session = token ? sessions.get(token) : undefined;
       const world =
         session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
-      if (path === '/health' && req.method === 'GET')
-        return res.json({
-          ok: true,
-          oauth: OAUTH_ENABLED ? 'google' : 'disabled',
-          persistence: pool ? 'postgres' : 'memory',
-        });
+      if (path === '/health' && req.method === 'GET') {
+        let database = pool ? 'unreachable' : 'memory';
+        if (pool) {
+          try {
+            await pool.query('SELECT 1');
+            database = 'postgres';
+          } catch (error) {
+            console.error('database ping failed', error instanceof Error ? error.message : 'unknown');
+          }
+        }
+        return res.json({ ok: true, oauth: OAUTH_ENABLED ? 'google' : 'disabled', persistence: database });
+      }
       if (path === '/catalog' && req.method === 'GET')
         return res.json({ shops, services, demo: true });
       if ((path === '/auth/google' || path === '/auth/google/start') && req.method === 'GET')
