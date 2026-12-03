@@ -424,7 +424,7 @@ export default function BarberApp() {
         <span className="demo-dot" />
         {t('Un petit aperçu. Une grande envie de revenir.', 'لمحة صغيرة، ورغبة كبيرة في العودة.')}
         <span className="demo-label">
-          {t('PRÉ-RELEASE · DONNÉES DE DÉMO', 'نسخة تجريبية · بيانات توضيحية')}
+          {t('BARBER · TUNISIE', 'حلاق · تونس')}
         </span>
       </div>
       <header className="header">

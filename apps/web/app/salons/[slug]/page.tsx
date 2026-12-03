@@ -77,7 +77,6 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
       </Link>
       <div className="detail-image">
         <img src={shop.image} alt={`Illustration du salon ${shop.name}`} />
-        <span className="demo-tag">ÉTABLISSEMENT FICTIF · DÉMONSTRATION</span>
       </div>
       <div className="detail-grid">
         <div>
