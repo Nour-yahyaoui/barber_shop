@@ -112,7 +112,7 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
                   <strong>{service.name}</strong>
                   <small>{service.minutes} minutes</small>
                 </span>
-                <strong>{service.minutes} min</strong>
+                <strong>Prix au salon</strong>
               </div>
             ))}
           </section>
