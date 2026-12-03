@@ -154,10 +154,12 @@ class ApiController {
   }
 }
 @Module({ controllers: [ApiController] })
-class AppModule {}
+export class AppModule {}
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bodyParser: true });
   app.enableShutdownHooks();
   await app.listen(Number(process.env.API_PORT || 4000), '0.0.0.0');
 }
-bootstrap();
+if (!process.env.VERCEL) {
+  bootstrap();
+}
