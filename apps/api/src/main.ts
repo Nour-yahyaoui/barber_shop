@@ -47,6 +47,14 @@ type Profile = {
 };
 type Session = { worldId: string; role: Role; expires: number; profile?: Profile };
 
+/** Prices stay in the database for later; they never reach a screen or a payload. */
+function withoutPrice<T extends object>(item: T): T {
+  const copy = { ...item } as Record<string, unknown>;
+  delete copy.price;
+  delete copy.extra;
+  return copy as T;
+}
+
 const worlds = new Map<string, World>();
 const sessions = new Map<string, Session>();
 const attempts = new Map<string, { count: number; reset: number }>();
@@ -497,7 +505,10 @@ class ApiController {
         });
       }
       if (path === '/catalog' && req.method === 'GET')
-        return res.json({ shops: await fullCatalog(), services });
+        return res.json({
+          shops: (await fullCatalog()).map(withoutPrice),
+          services: services.map(withoutPrice),
+        });
       if ((path === '/auth/google' || path === '/auth/google/start') && req.method === 'GET')
         return startGoogleAuth(req, res);
       if (path === '/auth/google/callback' && req.method === 'GET')
@@ -616,7 +627,7 @@ class ApiController {
           referrals: w.referrals,
           referralAwarded: w.referralAwarded,
           inviteCode: `B-${w.id.slice(0, 8)}`,
-          bookings: visible.slice((page - 1) * limit, page * limit),
+          bookings: visible.slice((page - 1) * limit, page * limit).map(withoutPrice),
           pagination: { page, limit, total: visible.length },
           events: role === 'barber' && w.paid ? w.events.slice(0, 10) : [],
         });
@@ -625,7 +636,7 @@ class ApiController {
         if (role !== 'customer') throw new DomainError(403, 'Réservé aux clients.');
         const created = book(w, req.body, await fullCatalog());
         await persist();
-        return res.status(201).json(created);
+        return res.status(201).json(withoutPrice(created));
       }
       const match = path.match(/^\/bookings\/([a-z0-9-]+)\/(accept|complete|cancel|rate)$/);
       if (match && req.method === 'POST') {
@@ -633,12 +644,12 @@ class ApiController {
           if (role !== 'customer') throw new DomainError(403, 'Réservé au client de la séance.');
           const rated = rate(w, match[1], req.body.rating);
           await persist();
-          return res.json(rated);
+          return res.json(withoutPrice(rated));
         }
         const changed = transition(w, role, match[1], match[2]);
         if (role === 'barber') await setBookingStatus(changed.id, changed.status);
         await persist();
-        return res.json(changed);
+        return res.json(withoutPrice(changed));
       }
       if (path === '/demo/subscription' && req.method === 'POST') {
         if (role !== 'barber') throw new DomainError(403, 'Réservé à la démo barbier.');
