@@ -4075,3 +4075,9 @@ legend,
   position: relative;
   z-index: 1;
 }
+
+/* Hero overlay labels must sit above the dark gradient scrim */
+.barber-hero-card > .hero-photo-label,
+.barber-hero-card > .floating-note {
+  z-index: 2;
+}
