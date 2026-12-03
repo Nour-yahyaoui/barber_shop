@@ -550,58 +550,90 @@ export default function BarberApp() {
             </div>
             <div className="home-layout">
               <div className="home-left">
-                <section className="hero">
-                  <div className="hero-copy">
-                    <span className="eyebrow">
-                      <span className="tiny-rule" />
-                      {t('BIEN COIFFÉ. BIEN ENTOURÉ.', 'أناقة تجمعنا.')}
+                <section className="barber-hero-card">
+                  <img
+                    className="hero-bg"
+                    src="/images/hero-barber.jpg"
+                    alt={s('Salon de barbier moderne', 'صالون حلاقة عصري')}
+                  />
+                  <div className="barber-hero-content">
+                    <span className="barber-hero-eyebrow">
+                      {t('COUPE · STYLE · CONFIANCE', 'حلاقة · أناقة · ثقة')}
                     </span>
-                    <h1>
-                      {t('Votre prochain', 'موعدك القادم،')}
+                    <h1 className="barber-hero-title">
+                      {t('Votre style,', 'أناقتك،')}
                       <br />
-                      <em>{t('bon moment.', 'لحظة على ذوقك.')}</em>
+                      <span>{t('notre priorité.', 'أولويتنا.')}</span>
                     </h1>
-                    <p>
-                      {t('Un bon barbier. Un créneau qui vous va.', 'حلّاق ممتاز. موعد يناسبك.')}
-                      <br />
-                      {t('Et c’est vous, en mieux.', 'وأنت، بأحلى إطلالة.')}
+                    <p className="barber-hero-sub">
+                      {t(
+                        'Une expérience barber unique, avec des professionnels passionnés et un service haut de gamme.',
+                        'تجربة حلاقة فريدة مع محترفين شغوفين وخدمة راقية.',
+                      )}
                     </p>
-                    <button
-                      className="button ink"
-                      onClick={() =>
-                        document
-                          .getElementById('salons')
-                          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                      }
-                    >
-                      {t('Trouver mon barbier', 'اعثر على حلّاقك')}
-                      <Icon name="right" size={17} />
-                    </button>
-                    <div className="hero-foot">
-                      <div className="mini-avatars">
-                        <span>AM</span>
-                        <span>SY</span>
-                        <span>MK</span>
-                      </div>
-                      <span>
-                        {t('Les bonnes adresses se partagent.', 'العناوين المميزة تستحق المشاركة.')}
-                        <strong>
-                          <Icon name="star" size={11} />
-                          {t('Des voisins, pas des numéros.', 'جيران، مش مجرد أرقام.')}
-                        </strong>
-                      </span>
+                    <div className="barber-hero-actions">
+                      <button
+                        className="barber-btn-red"
+                        onClick={() =>
+                          document
+                            .getElementById('salons')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                      >
+                        {t('Réserver maintenant', 'احجز الآن')}
+                        <Icon name="right" size={16} />
+                      </button>
+                      <button
+                        className="barber-btn-outline"
+                        onClick={() =>
+                          document
+                            .getElementById('services-showcase')
+                            ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                      >
+                        {t('Découvrir nos services', 'اكتشف خدماتنا')}
+                      </button>
                     </div>
                   </div>
-                  <div className="hero-image">
-                    <img
-                      src="/images/barber-studio.webp"
-                      alt={s(
-                        'Un salon de barbier lumineux aux couleurs méditerranéennes — illustration de démo',
-                        'صالون حلّاق مضيء بطابع متوسطي — صورة توضيحية',
+                </section>
+                <div id="services-showcase" className="barber-services-row" style={{ marginTop: 18 }}>
+                  <div>
+                    <span className="eyebrow">
+                      <span className="tiny-rule" />
+                      {t('Nos services', 'خدماتنا')}
+                    </span>
+                    <h2 style={{ fontSize: '1.35rem', margin: '6px 0 8px' }}>
+                      {t('Plus qu’une coupe,', 'أكثر من مجرد حلاقة،')}{' '}
+                      <span style={{ color: '#b91c1c' }}>{t('un style de vie.', 'أسلوب حياة.')}</span>
+                    </h2>
+                    <p style={{ fontSize: '0.88rem', opacity: 0.8 }}>
+                      {t(
+                        'Découvrez nos services et trouvez celui qui vous correspond.',
+                        'اكتشف خدماتنا واختر ما يناسبك.',
                       )}
-                    />
-                    <span className="hero-photo-label">
-                      <Icon name="pin" size={12} />
+                    </p>
+                  </div>
+                  <div className="barber-service-card">
+                    <img src="/images/service-cut.jpg" alt={s('Coupe classique', 'حلاقة كلاسيكية')} />
+                    <strong>{t('Coupe classique', 'حلاقة كلاسيكية')}</strong>
+                    <small>{t('À partir de 25 TND', 'ابتداءً من 25 د.ت')}</small>
+                  </div>
+                  <div className="barber-service-card">
+                    <img src="/images/service-beard.jpg" alt={s('Taille de barbe', 'تشذيب اللحية')} />
+                    <strong>{t('Taille de barbe', 'تشذيب اللحية')}</strong>
+                    <small>{t('À partir de 20 TND', 'ابتداءً من 20 د.ت')}</small>
+                  </div>
+                  <div className="barber-service-card">
+                    <img src="/images/service-style.jpg" alt={s('Coiffure stylée', 'تصفيف عصري')} />
+                    <strong>{t('Coiffure stylée', 'تصفيف عصري')}</strong>
+                    <small>{t('À partir de 30 TND', 'ابتداءً من 30 د.ت')}</small>
+                  </div>
+                  <div className="barber-service-card">
+                    <img src="/images/service-facial.jpg" alt={s('Soin du visage', 'العناية بالبشرة')} />
+                    <strong>{t('Soin du visage', 'العناية بالبشرة')}</strong>
+                    <small>{t('À partir de 30 TND', 'ابتداءً من 30 د.ت')}</small>
+                  </div>
+                </div>
                       La Marsa, Tunis
                     </span>
                     <div className="floating-note">
