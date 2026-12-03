@@ -46,7 +46,7 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
     name: shop.name,
     description: `${shop.tagline} — ${shop.area}`,
     image: shop.image,
-    url: `https://barber-web-alpha-pixel-projects.vercel.app/salons/${shop.slug}`,
+    url: `https://barber-tn.vercel.app/salons/${shop.slug}`,
     address: {
       '@type': 'PostalAddress',
       streetAddress: shop.address,
@@ -57,7 +57,7 @@ export default async function Salon({ params }: { params: Promise<{ slug: string
     isPartOf: {
       '@type': 'WebSite',
       name: 'barber.',
-      url: 'https://barber-web-alpha-pixel-projects.vercel.app',
+      url: 'https://barber-tn.vercel.app',
     },
   };
   return (

@@ -2,7 +2,7 @@ import type { MetadataRoute } from 'next';
 import { shops } from '../../api/src/catalog';
 
 const BASE_URL =
-  process.env.NEXT_PUBLIC_SITE_URL || 'https://barber-web-alpha-pixel-projects.vercel.app';
+  process.env.NEXT_PUBLIC_SITE_URL || 'https://barber-tn.vercel.app';
 
 export default function sitemap(): MetadataRoute.Sitemap {
   return [
