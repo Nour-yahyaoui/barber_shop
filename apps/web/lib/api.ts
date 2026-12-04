@@ -49,6 +49,8 @@ export type Booking = {
   id: string;
   shopId: string;
   customer: string;
+  /** True when the signed-in account booked this session itself. */
+  mine?: boolean;
   service: string;
   date: string;
   time: string;
@@ -64,7 +66,15 @@ export type State = {
   demo: boolean;
   provider?: string | null;
   profile?: { name: string; email: string; picture: string } | null;
-  shop?: { id: string; slug: string; name: string; address: string; area: string } | null;
+  shop?: {
+    id: string;
+    slug: string;
+    name: string;
+    address: string;
+    area: string;
+    role?: 'owner' | 'staff';
+    team?: { name: string; email: string | null; role: string }[];
+  } | null;
   name: string;
   paid: boolean;
   stamps: number;

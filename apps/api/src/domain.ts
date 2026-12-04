@@ -12,6 +12,10 @@ export type Role = 'customer' | 'barber';
 export type Booking = {
   id: string;
   shopId: string;
+  /** Who booked it; stripped from responses, replaced by `mine`. */
+  customerId?: string;
+  /** True when the signed-in account is the customer of this row. */
+  mine?: boolean;
   customer: string;
   service: string;
   date: string;
@@ -179,18 +183,25 @@ function toMin(t: string) {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
 }
-export function transition(w: World, role: Role, id: string, action: string) {
+export function transition(
+  w: World,
+  role: Role,
+  id: string,
+  action: string,
+  options: { ownShopId?: string; mine?: (b: Booking) => boolean } = {},
+) {
   const b = w.bookings.find((x) => x.id === id);
   if (!b) throw new DomainError(404, 'Rendez-vous introuvable.');
   if (action === 'cancel') {
-    if (role !== 'customer' || b.customer !== w.customer)
-      throw new DomainError(403, 'Ce rendez-vous ne vous appartient pas.');
+    const ownsIt = role === 'customer' ? b.customer === w.customer : Boolean(options.mine?.(b));
+    if (!ownsIt) throw new DomainError(403, 'Ce rendez-vous ne vous appartient pas.');
     if (!['pending', 'accepted'].includes(b.status))
       throw new DomainError(409, 'Ce rendez-vous ne peut plus être annulé.');
     b.status = 'cancelled';
   } else {
     authorize(role, 'barber', w, true);
-    if (b.shopId !== 'atelier')
+    const ownShopId = options.ownShopId ?? 'atelier';
+    if (b.shopId !== ownShopId)
       throw new DomainError(403, 'Ce rendez-vous appartient à un autre salon.');
     if (action === 'accept' && b.status === 'pending') b.status = 'accepted';
     else if (action === 'complete' && b.status === 'accepted') {

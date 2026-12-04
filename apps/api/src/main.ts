@@ -8,10 +8,13 @@ import { put } from '@vercel/blob';
 import { shops, services } from './catalog';
 import {
   type Db,
+  addMemberByEmail,
   createShop,
   ensureSchema,
+  findOwnedShop,
   findShopByOwner,
   findUser,
+  listTeam,
   isUuid,
   listShops,
   SHOP_IDS,
@@ -20,6 +23,7 @@ import {
   loadShopBookingsById,
   loadWorldSnapshot,
   saveBookings,
+  saveBooking,
   saveWorldSnapshot,
   upsertUser,
 } from './store';
@@ -52,6 +56,7 @@ function withoutPrice<T extends object>(item: T): T {
   const copy = { ...item } as Record<string, unknown>;
   delete copy.price;
   delete copy.extra;
+  delete copy.customerId;
   return copy as T;
 }
 
@@ -174,7 +179,7 @@ async function resolveUserId(profile: Profile): Promise<string | null> {
   try {
     return (
       (await findUser(db, profile.subject)) ||
-      (await upsertUser(db, randomUUID(), profile.subject, profile.name))
+      (await upsertUser(db, randomUUID(), profile.subject, profile.name, profile.email))
     );
   } catch (error) {
     console.error('user upsert failed', error instanceof Error ? error.message : 'unknown');
@@ -296,6 +301,44 @@ function startGoogleAuth(req: Request, res: Response) {
   return res.redirect(302, `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`);
 }
 
+type SessionLike = { worldId: string; role: Role; expires: number; profile?: Profile };
+
+/** The people who work in a salon, owner first. Empty when the database is away. */
+async function teamOf(shopId: string) {
+  if (!db || !(await ensureSchemaOnce())) return [];
+  try {
+    const team = await listTeam(db, shopId);
+    return team.map((member) => ({
+      name: member.name,
+      email: member.email,
+      role: member.role === 'owner' ? 'owner' : 'staff',
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** Owner adds a colleague: both then see the same agenda, each with their own hat. */
+async function addStaff(req: Request, session: SessionLike | undefined) {
+  const userId = session?.profile?.userId;
+  if (!session?.profile || !userId || !db)
+    throw new DomainError(403, 'Connectez-vous avec Google pour gérer votre équipe.');
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+    throw new DomainError(400, 'Indiquez l’adresse Google de votre collègue.');
+  const shop = await findOwnedShop(db, userId);
+  if (!shop) throw new DomainError(403, 'Seul le propriétaire ajoute des barbiers.');
+  const result = await addMemberByEmail(db, shop.id, email);
+  if (result === 'unknown')
+    throw new DomainError(
+      404,
+      'Cette personne doit d’abord se connecter une fois avec Google, puis vous pourrez l’ajouter.',
+    );
+  if (result === 'already')
+    throw new DomainError(409, 'Cette personne fait déjà partie de votre salon.');
+  return { added: email, team: await teamOf(shop.id) };
+}
+
 async function finishGoogleAuth(req: Request, res: Response) {
   const fail = (reason: string) => res.redirect(302, `/?auth=error&reason=${reason}`);
   if (!OAUTH_ENABLED) return fail('disabled');
@@ -362,7 +405,9 @@ async function finishGoogleAuth(req: Request, res: Response) {
   };
   profile.userId = await resolveUserId(profile);
 
-  const role: Role = BARBER_EMAILS.has(email) ? 'barber' : 'customer';
+  // Nobody picks a "type" of account: the salon space opens when you work in one.
+  const memberShop = profile.userId ? await findShopByOwner(db!, profile.userId) : null;
+  const role: Role = memberShop || BARBER_EMAILS.has(email) ? 'barber' : 'customer';
   const worldKey = `google:${subject}`;
   const world =
     (await loadWorld(subject, profile.userId, profile.name, role === 'barber' ? 'atelier' : undefined)) ||
@@ -559,7 +604,7 @@ class ApiController {
           throw new DomainError(400, 'Indiquez une adresse complète.');
         if (area.length < 2 || area.length > 60)
           throw new DomainError(400, 'Indiquez votre quartier.');
-        const existing = await findShopByOwner(db, userId);
+        const existing = await findOwnedShop(db, userId);
         if (existing) throw new DomainError(409, 'Vous avez déjà un salon.');
         const shop = await createShop(db, userId, { id: randomUUID(), name, address, area });
         // Opening a salon makes this account a barber for the rest of the session.
@@ -581,30 +626,73 @@ class ApiController {
         });
         return res.status(201).json({ shop });
       }
+      if (path === '/shops/staff' && req.method === 'POST')
+        return await addStaff(req, session);
       if (!session || !world) throw new DomainError(401, 'Connectez-vous ou continuez en démo.');
       const w = world,
         role = session.role;
+      /** Swapping spaces never changes the account, only where it looks. */
+      if (path === '/mode' && req.method === 'POST') {
+        const mode = req.body.mode;
+        if (mode !== 'customer' && mode !== 'barber')
+          throw new DomainError(400, 'Choisissez l’espace client ou l’espace salon.');
+        if (session.profile) {
+          res.cookie(
+            'barber_session',
+            signToken({
+              sub: session.profile.subject,
+              role: mode,
+              uid: session.profile.userId ?? '',
+              name: session.profile.name,
+              email: session.profile.email,
+              picture: session.profile.picture,
+              exp: Math.floor(Date.now() / 1000) + 7 * 86400,
+            }),
+            {
+              httpOnly: true,
+              sameSite: 'lax',
+              secure: secureCookies(req),
+              maxAge: WORLD_TTL,
+              path: '/',
+            },
+          );
+        } else {
+          session.role = mode;
+        }
+        session.role = mode;
+        // Signed-in worlds reload with the new agenda; demo worlds are built once.
+        if (session.profile) worlds.delete(session.worldId);
+        return res.json({ mode });
+      }
       let ownerShop = null;
-      if (role === 'barber' && session.profile?.userId && db && (await ensureSchemaOnce())) {
+      if (session.profile?.userId && db && (await ensureSchemaOnce())) {
         try {
           ownerShop = await findShopByOwner(db, session.profile.userId);
         } catch (error) {
           console.error('shop lookup failed', error instanceof Error ? error.message : 'unknown');
         }
       }
+      const userId = session.profile?.userId ?? null;
       if (path === '/state' && req.method === 'GET') {
-        if (role === 'barber' && ownerShop && db)
-          w.bookings = await loadShopBookingsById(db, ownerShop.id);
         const page = Math.max(1, Number(req.query.page) || 1),
           limit = 20;
-        // An owner sees the rows of the salon they opened, not the seeded atelier.
-        const ownShopId = ownerShop?.id ?? 'atelier';
-        const visible =
-          role === 'barber'
-            ? w.paid
-              ? w.bookings.filter((b) => b.shopId === ownShopId)
-              : []
-            : w.bookings.filter((b) => b.customer === w.customer);
+        let rows = w.bookings;
+        if (db && (await ensureSchemaOnce())) {
+          if (userId) rows = await loadBookings(db, userId);
+          if (role === 'barber' && ownerShop) {
+            const agenda = await loadShopBookingsById(db, ownerShop.id);
+            const seen = new Set<string>();
+            rows = [...agenda, ...rows].filter((b) =>
+              seen.has(b.id) ? false : (seen.add(b.id), true),
+            );
+          }
+        }
+        const marked = rows.map((b) => ({
+          ...b,
+          mine: userId ? b.customerId === userId : b.customer === w.customer,
+        }));
+        // The client space is your own sessions; the salon space is the whole agenda.
+        const visible = role === 'barber' ? (w.paid ? marked : []) : marked.filter((b) => b.mine);
         return res.json({
           role,
           demo: !session.profile,
@@ -612,7 +700,10 @@ class ApiController {
           profile: session.profile
             ? { name: session.profile.name, email: session.profile.email, picture: session.profile.picture }
             : null,
-          name: role === 'barber' ? (ownerShop?.name ?? world.barberName) : world.customer,
+          name:
+            role === 'barber'
+              ? (ownerShop?.name ?? session.profile?.name ?? world.barberName)
+              : world.customer,
           shop: ownerShop
             ? {
                 id: ownerShop.id,
@@ -620,6 +711,8 @@ class ApiController {
                 name: ownerShop.name,
                 address: ownerShop.address,
                 area: ownerShop.area || 'Tunis',
+                role: ownerShop.member_role ?? 'owner',
+                team: await teamOf(ownerShop.id),
               }
             : null,
           paid: w.paid,
@@ -633,8 +726,22 @@ class ApiController {
         });
       }
       if (path === '/bookings' && req.method === 'POST') {
-        if (role !== 'customer') throw new DomainError(403, 'Réservé aux clients.');
-        const created = book(w, req.body, await fullCatalog());
+        // A barber books like anyone else, including in their own salon.
+        const catalog = await fullCatalog();
+        const targetUuid = SHOP_IDS[String(req.body.shopId)] ?? String(req.body.shopId);
+        const others =
+          db && (await ensureSchemaOnce()) && isUuid(targetUuid)
+            ? await loadShopBookingsById(db, targetUuid)
+            : [];
+        const seen = new Set(w.bookings.map((b) => b.id));
+        const probe: World = {
+          ...w,
+          bookings: [...w.bookings, ...others.filter((b) => !seen.has(b.id))],
+        };
+        const created = book(probe, req.body, catalog);
+        created.mine = true;
+        w.bookings.unshift(created);
+        if (userId && db) await saveBooking(db, userId, created);
         await persist();
         return res.status(201).json(withoutPrice(created));
       }
@@ -646,7 +753,10 @@ class ApiController {
           await persist();
           return res.json(withoutPrice(rated));
         }
-        const changed = transition(w, role, match[1], match[2]);
+        const changed = transition(w, role, match[1], match[2], {
+          ownShopId: ownerShop?.id ?? 'atelier',
+          mine: (b) => Boolean(userId && b.customerId === userId),
+        });
         if (role === 'barber') await setBookingStatus(changed.id, changed.status);
         await persist();
         return res.json(withoutPrice(changed));

@@ -71,10 +71,19 @@ both apps and CI checks them together.
   Google client secret) — no server-side session store, so a cold start or a new
   deployment never logs anyone out. Demo guests keep the random-cookie map.
   Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` on https.
+- **One account, two spaces.** Nobody picks "client" or "barber" when signing in. The
+  signed cookie carries the *active space* (`POST /api/mode` re-signs it), so the same
+  person books sessions as a client and later opens their agenda — including a session
+  inside their own salon. `/state` marks each row with `mine` so a barber can cancel
+  their own visit without leaving the agenda.
 - **Owner-created salons.** `POST /api/shops` (Google-signed accounts only) inserts a
   row in `barber.shops`, links the owner through `barber.memberships`, seeds the three
   services and returns the shop. The salon then shows up in `GET /api/catalog`, has its
   own `/salons/<slug>` page, and its bookings land in the owner's agenda.
+- **A team per salon.** The owner adds colleagues by Google address
+  (`POST /api/shops/staff`); both rows live in `barber.memberships` (`role = owner |
+  staff`) and share the agenda, while each keeps their own client space. Only an owner
+  can open a second salon.
 - **No prices in the product.** Prices stay in the data model for later work, but the
   UI shows durations and the wording *prix au salon* instead of amounts.
 - **Persistence.** Bookings are rows in `barber.bookings` (stable UUIDs for the three

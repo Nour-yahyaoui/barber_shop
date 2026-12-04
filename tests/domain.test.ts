@@ -166,3 +166,33 @@ test('an unpaid shop cannot receive new customer bookings', () => {
   w.paid = false;
   rejects(() => book(w, input()), 409);
 });
+
+test('a barber books a session like any client, in their own salon too', () => {
+  const w = makeWorld();
+  const created = book(w, input());
+  assert.equal(created.customer, w.customer);
+  assert.equal(created.status, 'pending');
+  // Same account, salon hat on: it appears in the agenda it manages.
+  const seen = transition(w, 'barber', created.id, 'accept', { ownShopId: 'atelier' });
+  assert.equal(seen.status, 'accepted');
+  const cancelled = transition(w, 'barber', created.id, 'cancel', {
+    mine: (b) => b.id === created.id,
+  });
+  assert.equal(cancelled.status, 'cancelled');
+});
+
+test('a salon accepting another salon booking is still refused', () => {
+  const w = makeWorld();
+  const created = book(w, input());
+  rejects(
+    () => transition(w, 'barber', created.id, 'accept', { ownShopId: 'some-other-shop' }),
+    403,
+  );
+});
+
+test('a barber cannot cancel a session that is not theirs', () => {
+  const w = makeWorld();
+  const other = w.bookings.find((b) => b.customer === 'Amine');
+  assert.ok(other);
+  rejects(() => transition(w, 'barber', other!.id, 'cancel', { mine: () => false }), 403);
+});

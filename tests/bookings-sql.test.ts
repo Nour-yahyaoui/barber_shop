@@ -6,8 +6,12 @@ import {
   type Db,
   createShop,
   ensureSchema,
+  addMemberByEmail,
+  findOwnedShop,
   findShopByOwner,
   listShops,
+  listTeam,
+  saveBooking,
   loadBookings,
   loadShopBookings,
   loadShopBookingsById,
@@ -175,4 +179,62 @@ test('two owners cannot grab the same salon slug', async () => {
   });
   assert.equal(first.slug, 'maison-chic');
   assert.equal(second.slug, 'maison-chic-2');
+});
+
+test('a colleague added by email shares the agenda and keeps their own client space', async () => {
+  const { db, customerId } = await seed();
+  const shop = await createShop(db, customerId, {
+    id: randomUUID(),
+    name: 'Salon Deux Mains',
+    address: '9 avenue de la Liberté, Tunis',
+    area: 'Tunis',
+  });
+  const colleague = await upsertUser(
+    db,
+    randomUUID(),
+    'google-colleague',
+    'Sami Colleague',
+    'Sami@Example.TN',
+  );
+  assert.ok(colleague);
+
+  assert.equal(await addMemberByEmail(db, shop.id, 'sami@example.tn'), 'added');
+  assert.equal(await addMemberByEmail(db, shop.id, 'sami@example.tn'), 'already');
+  assert.equal(await addMemberByEmail(db, shop.id, 'nobody@example.tn'), 'unknown');
+
+  // Both hats for the colleague: they work here, and they can book here.
+  const theirShop = await findShopByOwner(db, colleague!);
+  assert.equal(theirShop?.id, shop.id);
+  assert.equal(theirShop?.member_role, 'staff');
+  // Only the owner can open a second salon.
+  assert.equal(await findOwnedShop(db, colleague!), null);
+  assert.equal((await findOwnedShop(db, customerId))?.id, shop.id);
+
+  const team = await listTeam(db, shop.id);
+  assert.deepEqual(
+    team.map((m) => `${m.name}:${m.role}`),
+    ['Amine Test:owner', 'Sami Colleague:staff'],
+  );
+
+  // The colleague books a session at their own salon.
+  const own = booking({ shopId: shop.id, customer: 'Sami Colleague', status: 'pending' });
+  await saveBooking(db, colleague!, own);
+  const agenda = await loadShopBookingsById(db, shop.id);
+  assert.equal(agenda.length, 1);
+  assert.equal(agenda[0].customerId, colleague);
+  assert.equal(agenda[0].shopId, shop.id);
+});
+
+test('saving one booking leaves the rest of the agenda intact', async () => {
+  const { db, customerId } = await seed();
+  const first = booking({ id: randomUUID(), date: '2026-12-06' });
+  const second = booking({ id: randomUUID(), date: '2026-12-08' });
+  await saveBooking(db, customerId, first);
+  await saveBooking(db, customerId, second);
+  const stored = await loadBookings(db, customerId);
+  assert.equal(stored.length, 2);
+  assert.deepEqual(
+    stored.map((b) => b.date).sort(),
+    ['2026-12-06', '2026-12-08'],
+  );
 });
