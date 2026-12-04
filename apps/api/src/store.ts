@@ -103,6 +103,7 @@ export async function ensureSchema(db: Db): Promise<void> {
      )`,
   );
   await db.query('ALTER TABLE barber.shops ADD COLUMN IF NOT EXISTS area text');
+  await db.query('ALTER TABLE barber.users ADD COLUMN IF NOT EXISTS email text');
   await db.query(
     `CREATE TABLE IF NOT EXISTS barber.memberships (
        shop_id uuid NOT NULL REFERENCES barber.shops(id),
@@ -111,6 +112,10 @@ export async function ensureSchema(db: Db): Promise<void> {
        PRIMARY KEY (shop_id, user_id)
      )`,
   );
+  await db.query(
+    "ALTER TABLE barber.memberships ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'owner'",
+  );
+  await db.query('CREATE INDEX IF NOT EXISTS memberships_user_idx ON barber.memberships (user_id)');
   await db.query(
     'CREATE INDEX IF NOT EXISTS bookings_customer_idx ON barber.bookings (customer_id, starts_at DESC)',
   );
@@ -155,13 +160,16 @@ export async function upsertUser(
   id: string,
   subject: string,
   displayName: string,
+  email?: string,
 ): Promise<string | null> {
   const { rows } = await db.query<{ id: string }>(
-    `INSERT INTO barber.users (id, google_subject, display_name)
-     VALUES ($1, $2, $3)
-     ON CONFLICT (google_subject) DO UPDATE SET display_name = EXCLUDED.display_name
+    `INSERT INTO barber.users (id, google_subject, display_name, email)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (google_subject) DO UPDATE SET
+       display_name = EXCLUDED.display_name,
+       email = COALESCE(EXCLUDED.email, barber.users.email)
      RETURNING id`,
-    [id, subject, displayName.slice(0, 100)],
+    [id, subject, displayName.slice(0, 100), email ? email.toLowerCase().slice(0, 200) : null],
   );
   return rows[0]?.id ?? null;
 }
@@ -174,7 +182,14 @@ export async function findUser(db: Db, subject: string): Promise<string | null> 
   return rows[0]?.id ?? null;
 }
 
-export type ShopRow = { id: string; slug: string; name: string; address: string; area: string | null };
+export type ShopRow = {
+  id: string;
+  slug: string;
+  name: string;
+  address: string;
+  area: string | null;
+  member_role?: string;
+};
 
 function slugify(value: string): string {
   return value
@@ -223,14 +238,66 @@ export async function createShop(
   return rows[0];
 }
 
+/** The salon this account works in: as its owner, or as a barber the owner added. */
 export async function findShopByOwner(db: Db, userId: string): Promise<ShopRow | null> {
   const { rows } = await db.query<ShopRow>(
-    `SELECT s.id, s.slug, s.name, s.address, s.area
+    `SELECT s.id, s.slug, s.name, s.address, s.area, m.role AS member_role
      FROM barber.shops s JOIN barber.memberships m ON m.shop_id = s.id
-     WHERE m.user_id = $1 ORDER BY m.created_at LIMIT 1`,
+     WHERE m.user_id = $1 ORDER BY (m.role = 'owner') DESC, m.created_at LIMIT 1`,
     [userId],
   );
   return rows[0] ?? null;
+}
+
+/** A salon this account owns, if any (staff cannot open a second salon). */
+export async function findOwnedShop(db: Db, userId: string): Promise<ShopRow | null> {
+  const { rows } = await db.query<ShopRow>(
+    `SELECT s.id, s.slug, s.name, s.address, s.area
+     FROM barber.shops s JOIN barber.memberships m ON m.shop_id = s.id
+     WHERE m.user_id = $1 AND m.role = 'owner' ORDER BY m.created_at LIMIT 1`,
+    [userId],
+  );
+  return rows[0] ?? null;
+}
+
+export type TeamMember = { name: string; email: string | null; role: string };
+
+/** Everyone who works in a salon, owner first. */
+export async function listTeam(db: Db, shopId: string): Promise<TeamMember[]> {
+  const { rows } = await db.query<TeamMember>(
+    `SELECT u.display_name AS name, u.email, m.role
+     FROM barber.memberships m JOIN barber.users u ON u.id = m.user_id
+     WHERE m.shop_id = $1 ORDER BY (m.role = 'owner') DESC, m.created_at`,
+    [shopId],
+  );
+  return rows;
+}
+
+/**
+ * Add a colleague to the salon by Google address. They must have signed in once,
+ * otherwise there is no account to attach the shift to.
+ */
+export async function addMemberByEmail(
+  db: Db,
+  shopId: string,
+  email: string,
+): Promise<'added' | 'already' | 'unknown'> {
+  const { rows } = await db.query<{ id: string }>(
+    'SELECT id FROM barber.users WHERE lower(email) = lower($1) LIMIT 1',
+    [email],
+  );
+  if (!rows.length) return 'unknown';
+  const userId = rows[0].id;
+  const existing = await db.query<{ role: string }>(
+    'SELECT role FROM barber.memberships WHERE shop_id = $1 AND user_id = $2',
+    [shopId, userId],
+  );
+  if (existing.rows.length) return 'already';
+  await db.query(
+    "INSERT INTO barber.memberships (shop_id, user_id, role) VALUES ($1, $2, 'staff') ON CONFLICT DO NOTHING",
+    [shopId, userId],
+  );
+  return 'added';
 }
 
 export async function listShops(db: Db): Promise<ShopRow[]> {
@@ -248,6 +315,32 @@ export function isUuid(value: string): boolean {
 function shopIdFor(value: string): string | null {
   if (SHOP_IDS[value]) return SHOP_IDS[value];
   return isUuid(value) ? value : null;
+}
+
+/** Upsert a single booking without touching the rest of the customer's agenda. */
+export async function saveBooking(db: Db, customerId: string, booking: Booking): Promise<void> {
+  const shopId = shopIdFor(booking.shopId);
+  const serviceId = SERVICE_IDS[booking.service];
+  if (!shopId || !serviceId) return;
+  await db.query(
+    `INSERT INTO barber.bookings
+       (id, shop_id, customer_id, service_id, starts_at, minutes, price_millimes, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (shop_id, id) DO UPDATE SET
+       starts_at = EXCLUDED.starts_at,
+       minutes = EXCLUDED.minutes,
+       status = EXCLUDED.status`,
+    [
+      booking.id,
+      shopId,
+      customerId,
+      serviceId,
+      startsAt(booking.date, booking.time),
+      booking.minutes,
+      Math.round(booking.price * 1000),
+      STATUS_TO_CODE[booking.status] ?? 0,
+    ],
+  );
 }
 
 /** Write the agenda of one customer, replacing whatever was stored for them. */
@@ -303,11 +396,12 @@ type BookingRow = {
   minutes: number;
   price_millimes: number;
   status: number;
+  customer_id: string;
 };
 
 export async function loadBookings(db: Db, customerId: string): Promise<Booking[]> {
   const { rows } = await db.query<BookingRow>(
-    `SELECT id, shop_id, service_id, starts_at, minutes, price_millimes, status
+    `SELECT id, shop_id, service_id, starts_at, minutes, price_millimes, status, customer_id
      FROM barber.bookings WHERE customer_id = $1 ORDER BY starts_at DESC`,
     [customerId],
   );
@@ -318,6 +412,7 @@ export async function loadBookings(db: Db, customerId: string): Promise<Booking[
     return {
       id: row.id,
       shopId,
+      customerId: row.customer_id,
       customer: '',
       service,
       date: dateFormat.format(at),
@@ -341,7 +436,7 @@ export async function loadShopBookings(db: Db, shopSlug: string): Promise<Bookin
 export async function loadShopBookingsById(db: Db, shopId: string): Promise<Booking[]> {
   const { rows } = await db.query<BookingRow & { display_name: string }>(
     `SELECT b.id, b.shop_id, b.service_id, b.starts_at, b.minutes, b.price_millimes, b.status,
-            u.display_name
+            b.customer_id, u.display_name
      FROM barber.bookings b JOIN barber.users u ON u.id = b.customer_id
      WHERE b.shop_id = $1 ORDER BY b.starts_at DESC`,
     [shopId],
@@ -351,6 +446,7 @@ export async function loadShopBookingsById(db: Db, shopId: string): Promise<Book
     return {
       id: row.id,
       shopId: SHOP_IDS_BY_UUID[row.shop_id] ?? row.shop_id,
+      customerId: row.customer_id,
       customer: row.display_name,
       service: SERVICE_IDS_BY_NUMBER[row.service_id] ?? 'cut',
       date: dateFormat.format(at),

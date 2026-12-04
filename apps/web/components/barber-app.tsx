@@ -91,6 +91,7 @@ export default function BarberApp() {
   const [shopName, setShopName] = useState('');
   const [shopArea, setShopArea] = useState('');
   const [shopAddress, setShopAddress] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
   const [state, setState] = useState<State | null>(null);
   const [shops, setShops] = useState<Shop[]>([]);
   const [loading, setLoading] = useState(true);
@@ -212,6 +213,20 @@ export default function BarberApp() {
     return () => clearInterval(id);
   }, [state, refresh]);
   useEffect(() => {
+    if (!state || !shops.length) return;
+    const pending = sessionStorage.getItem('barber-pending-shop');
+    if (!pending) return;
+    sessionStorage.removeItem('barber-pending-shop');
+    const shop = shops.find((x) => x.slug === pending || x.id === pending);
+    if (shop) {
+      setSelected(shop);
+      setService('cut');
+      setTime(shop.next);
+      setDate(nextDate());
+      setModal('booking');
+    }
+  }, [state, shops]);
+  useEffect(() => {
     if (!shops.length) return;
     const slug = new URL(window.location.href).searchParams.get('shop');
     if (slug) {
@@ -245,12 +260,32 @@ export default function BarberApp() {
     setVisibleCount(6);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
-  function startBooking(shop: Shop) {
+  function startBooking(shop: Shop, wanted?: string) {
     setSelected(shop);
-    setService('cut');
+    setService(wanted ?? 'cut');
     setTime(shop.next);
     setDate(nextDate());
-    open(state ? 'booking' : 'login');
+    if (!state) {
+      // Survives the Google round-trip: the customer lands back in the slot picker.
+      sessionStorage.setItem('barber-pending-shop', shop.slug);
+      open('login');
+      return;
+    }
+    open('booking');
+  }
+  async function switchMode(mode: 'customer' | 'barber') {
+    if (!state || state.role === mode) return;
+    await action(async () => {
+      await api('/mode', { mode });
+      bookingPage.current = 1;
+      await refresh();
+      setTab(mode === 'barber' ? 'bookings' : 'discover');
+      setToast(
+        mode === 'barber'
+          ? s('Espace salon : votre agenda.', 'فضاء الصالون: أجندتك.')
+          : s('Espace client : réservez quand vous voulez.', 'فضاء العميل: احجز وقتما تشاء.'),
+      );
+    });
   }
   async function logout() {
     await action(async () => {
@@ -484,6 +519,32 @@ export default function BarberApp() {
             ))}
           </nav>
           <div className="header-actions">
+            {state && (
+              <div
+                className="space-switch"
+                role="group"
+                aria-label={s('Espace actif', 'الفضاء الحالي')}
+              >
+                <button
+                  className={barber ? '' : 'active'}
+                  aria-pressed={!barber}
+                  disabled={busy}
+                  onClick={() => switchMode('customer')}
+                >
+                  <Icon name="user" size={14} />
+                  {t('Client', 'عميل')}
+                </button>
+                <button
+                  className={barber ? 'active' : ''}
+                  aria-pressed={barber}
+                  disabled={busy}
+                  onClick={() => switchMode('barber')}
+                >
+                  <Icon name="scissors" size={14} />
+                  {t('Salon', 'صالون')}
+                </button>
+              </div>
+            )}
             <button
               className="language-button"
               onClick={() => setLang(ar ? 'fr' : 'ar')}
@@ -1007,7 +1068,9 @@ export default function BarberApp() {
                     <div className="barber-toolbar">
                       <span className="status-online">
                         <span className="live-dot" />
-                        {t('L’Atelier du Barbier · Démo', 'L’Atelier du Barbier · تجريبي')}
+                        {state.shop
+                          ? `${state.shop.name} · ${state.shop.role === 'staff' ? s('équipe', 'الفريق') : s('propriétaire', 'المالك')}`
+                          : t('Votre salon bientôt ici', 'صالونك قريبًا هنا')}
                       </span>
                       <button
                         className="text-button"
@@ -1058,7 +1121,12 @@ export default function BarberApp() {
                             <span className={`status-badge ${b.status}`}>
                               <Bidi text={(ar ? statusArabic : statusNames)[b.status]} />
                             </span>
-                            <h3>{barber ? b.customer : shop?.name}</h3>
+                            <h3>
+                              {barber ? b.customer : shop?.name}
+                              {barber && b.mine && (
+                                <em className="you-badge">{t('vous', 'أنت')}</em>
+                              )}
+                            </h3>
                             <p>
                               <Bidi text={(ar ? serviceArabic : serviceNames)[b.service]} />
                               <span>
@@ -1106,9 +1174,40 @@ export default function BarberApp() {
                                     <Icon name="right" size={16} />
                                   </button>
                                 )}
+                                {b.mine && ['pending', 'accepted'].includes(b.status) && (
+                                  <button
+                                    className="text-button muted"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      action(async () => {
+                                        if (
+                                          !window.confirm(
+                                            s('Annuler votre propre séance ?', 'إلغاء موعدك؟'),
+                                          )
+                                        )
+                                          return;
+                                        await api(`/bookings/${b.id}/cancel`, {});
+                                        await refresh();
+                                        setToast(s('Séance annulée.', 'تم إلغاء الموعد.'));
+                                      })
+                                    }
+                                  >
+                                    {t('Annuler ma séance', 'إلغاء موعدي')}
+                                  </button>
+                                )}
                               </>
                             ) : (
                               <>
+                                {!['pending', 'accepted'].includes(b.status) && shop && (
+                                  <button
+                                    className="button outline"
+                                    disabled={busy}
+                                    onClick={() => startBooking(shop, b.service)}
+                                  >
+                                    <Icon name="calendar" size={15} />
+                                    {t('Réserver à nouveau', 'احجز مجددًا')}
+                                  </button>
+                                )}
                                 {['pending', 'accepted'].includes(b.status) && (
                                   <button
                                     className="text-button muted"
@@ -1446,14 +1545,74 @@ export default function BarberApp() {
                         </div>
                         <p className="small-note">
                           {t(
-                            'Votre salon est en ligne et visible dans la découverte. Les réservations arrivent dans votre agenda.',
-                            'صالونك متاح الآن ويظهر في الاستكشاف، والحجوزات تصل إلى أجندتك.',
+                            'Votre salon est en ligne. Les réservations arrivent dans votre agenda.',
+                            'صالونك متاح الآن، والحجوزات تصل إلى أجندتك.',
                           )}
                         </p>
                         <a className="button outline full" href={`/salons/${state.shop.slug}`}>
                           {t('Voir la page du salon', 'زر صفحة الصالون')}
                           <Icon name="right" size={16} />
                         </a>
+                        {state.shop.team && state.shop.team.length > 0 && (
+                          <div className="team-list">
+                            <h3>{t('L’équipe', 'الفريق')}</h3>
+                            {state.shop.team.map((member) => (
+                              <div className="team-row" key={`${member.name}-${member.email}`}>
+                                <span className="team-avatar">
+                                  {member.name.slice(0, 1).toUpperCase()}
+                                </span>
+                                <span>
+                                  <strong>{member.name}</strong>
+                                  <small>{member.email || '—'}</small>
+                                </span>
+                                <em>
+                                  {member.role === 'owner'
+                                    ? t('Propriétaire', 'المالك')
+                                    : t('Barbier', 'حلّاق')}
+                                </em>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {state.shop.role !== 'staff' && (
+                          <div className="team-invite">
+                            <h3>{t('Ajouter un barbier', 'أضف حلّاقًا')}</h3>
+                            <p className="small-note">
+                              {t(
+                                'Deux barbiers, un seul agenda. Votre collègue garde son propre espace client pour réserver chez vous.',
+                                'حلّاقان وأجندة واحدة. زميلك يحتفظ بفضاء عميل خاص به ليحجز عندك.',
+                              )}
+                            </p>
+                            <div className="team-invite-row">
+                              <input
+                                type="email"
+                                value={staffEmail}
+                                placeholder={s('collegue@gmail.com', 'زميل@gmail.com')}
+                                aria-label={s('Adresse Google du collègue', 'بريد الزميل')}
+                                onChange={(e) => setStaffEmail(e.target.value)}
+                              />
+                              <button
+                                className="button ink"
+                                disabled={busy || !staffEmail.includes('@')}
+                                onClick={() =>
+                                  action(async () => {
+                                    await api('/shops/staff', { email: staffEmail.trim() });
+                                    setStaffEmail('');
+                                    await refresh();
+                                    setToast(
+                                      s(
+                                        'Collègue ajouté. Il voit l’agenda en passant dans l’espace salon.',
+                                        'تمت إضافة الزميل. سيرى الأجندة في فضاء الصالون.',
+                                      ),
+                                    );
+                                  })
+                                }
+                              >
+                                {t('Ajouter', 'أضف')}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </>
                     ) : (
                       <>
@@ -1716,24 +1875,25 @@ export default function BarberApp() {
                   'تسجيل دخول آمن عبر Google. بدون كلمة مرور.',
                 )}
               </p>
+              <p className="one-account-note">
+                {t(
+                  'Un seul compte pour les deux côtés : client aujourd’hui, salon demain. Vous changez d’espace à tout moment, sans rien recréer.',
+                  'حساب واحد للجانبين: عميل اليوم وصالون غدًا. تنتقل بين الفضاءين وقتما تشاء.',
+                )}
+              </p>
               <div className="or-divider">
                 <span />
                 {t('OU, JUSTE POUR ESSAYER', 'أو، للتجربة فقط')}
                 <span />
               </div>
-              <p className="demo-login-title">{t('Continuer en démo', 'المتابعة كتجربة')}</p>
-              <div className="demo-roles">
+              <div className="demo-links">
                 <button disabled={busy} onClick={() => login('customer')}>
-                  <Icon name="user" size={24} />
-                  <strong>{t('Je suis client', 'أنا عميل')}</strong>
-                  <small>{t('Trouver, réserver, profiter', 'اكتشف، احجز، استمتع')}</small>
-                  <Icon name="right" size={17} />
+                  <Icon name="user" size={15} />
+                  {t('Démo client', 'تجربة عميل')}
                 </button>
                 <button disabled={busy} onClick={() => login('barber')}>
-                  <Icon name="scissors" size={24} />
-                  <strong>{t('Je suis barbier', 'أنا حلّاق')}</strong>
-                  <small>{t('Accueillir, coiffer, fidéliser', 'رحّب، قصّ، كافئ')}</small>
-                  <Icon name="right" size={17} />
+                  <Icon name="scissors" size={15} />
+                  {t('Démo salon', 'تجربة صالون')}
                 </button>
               </div>
               <p className="small-note centered">
