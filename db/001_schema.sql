@@ -20,6 +20,43 @@ CREATE TABLE barber.memberships (
   user_id uuid NOT NULL REFERENCES barber.users(id),
   PRIMARY KEY (shop_id, user_id)
 );
+CREATE TABLE barber.receipts (
+  id uuid PRIMARY KEY,
+  shop_id uuid NOT NULL REFERENCES barber.shops(id),
+  user_id uuid NOT NULL REFERENCES barber.users(id),
+  mime text NOT NULL CHECK (mime IN ('image/jpeg', 'image/png', 'image/webp')),
+  bytes integer NOT NULL CHECK (bytes BETWEEN 1 AND 3145728),
+  storage text NOT NULL CHECK (storage IN ('blob', 'db')),
+  url text,
+  data bytea,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+-- payment proofs are deleted after three months (apps/api/src/payments.ts)
+CREATE INDEX receipts_created_idx ON barber.receipts (created_at);
+
+CREATE TABLE barber.payment_requests (
+  id uuid PRIMARY KEY,
+  shop_id uuid NOT NULL REFERENCES barber.shops(id),
+  user_id uuid NOT NULL REFERENCES barber.users(id),
+  plan text NOT NULL CHECK (plan IN ('month', 'quarter', 'year')),
+  method text NOT NULL CHECK (method IN ('d17', 'cash')),
+  amount_millimes integer NOT NULL CHECK (amount_millimes > 0),
+  note text CHECK (length(note) <= 280),
+  receipt_id uuid REFERENCES barber.receipts(id) ON DELETE SET NULL,
+  status smallint NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),
+  admin_note text CHECK (length(admin_note) <= 280),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  decided_at timestamptz
+);
+CREATE INDEX payment_requests_shop_idx ON barber.payment_requests (shop_id, created_at DESC);
+CREATE INDEX payment_requests_status_idx ON barber.payment_requests (status, created_at DESC);
+
+CREATE TABLE barber.settings (
+  key text PRIMARY KEY,
+  value text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE barber.services (
   shop_id uuid NOT NULL REFERENCES barber.shops(id),
   id smallint NOT NULL,

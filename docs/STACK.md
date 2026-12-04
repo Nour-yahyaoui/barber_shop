@@ -170,3 +170,18 @@ is unset, so no `.env` file is required to start.
    agenda; there is no salon-onboarding flow yet.
 4. **Observer mode remains.** The demo role picker is kept for reviewing both sides of
    the product without an account.
+
+## Abonnements, paiements et administration
+
+- **Plans** (`apps/api/src/payments.ts`) : 1 mois / 30 j / 29 000 millimes, 3 mois / 90 j / 79 000, 12 mois / 365 j / 249 000. Les montants restent des entiers en millimes et n'apparaissent que dans le parcours de paiement, jamais sur les cartes salon ou service.
+- **Parcours** : un propriétaire ouvre « Détails du paiement » depuis son profil. D17 → il envoie une capture ; espèces → il envoie une demande simple. Une seule demande en attente par salon.
+- **Reçus** : `PUT` dans Vercel Blob quand `BLOB_READ_WRITE_TOKEN` est présent, sinon en `bytea` dans `barber.receipts`. TTL 90 jours, purge au fil des requêtes (`purgeOldReceipts`). Lecture serveur uniquement : `GET /api/receipts/:id` exige le propriétaire ou l'admin.
+- **Décision** : `POST /api/admin/requests/:id/approve|reject`. L'`UPDATE ... WHERE status = 0` est le verrou : impossible de prolonger deux fois. Un accord ajoute les jours du plan à la suite de l'échéance en cours.
+- **Garde-fous** : `ADMIN_EMAILS` (séparés par virgules) + l'adresse du salon `iyedomri922@gmail.com` par défaut. Chaque route admin revérifie l'e-mail en base de session ; le `paid` du monde est recalculé depuis `shops.subscribed_until` à chaque requête, donc une échéance passée ferme l'agenda côté serveur. `/api/demo/subscription` refuse les comptes réels.
+- **Coordonnées D17 / RIB** : table `barber.settings`, saisies dans le tableau de bord, jamais codées en dur.
+
+### Activer Vercel Blob (une fois)
+
+1. Vercel → ce projet `barber-api` → **Storage** → **Create** → **Blob** → connecter au projet.
+2. `BLOB_READ_WRITE_TOKEN` apparaît tout seul dans les variables d'environnement.
+3. Redéployer. `/api/health` affiche `"receiptStorage":"blob"` ; sinon les nouveaux reçus restent en base Postgres et le tableau de bord l'indique.

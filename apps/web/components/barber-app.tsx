@@ -6,10 +6,29 @@ import { Icon, type IconName } from './icons';
 import { Bidi } from './bidi';
 import { LoyaltyMap } from './loyalty-map';
 import { QrScanner } from './qr-scanner';
-import { api, ApiError, type Booking, type Shop, type State } from '@/lib/api';
+import {
+  api,
+  ApiError,
+  type AdminOverview,
+  type Booking,
+  type PaymentsPanel,
+  type Plan,
+  type Shop,
+  type State,
+} from '@/lib/api';
 
-type Tab = 'discover' | 'bookings' | 'loyalty' | 'profile';
-type Modal = 'login' | 'booking' | 'rate' | 'invite' | 'reward' | 'scan' | 'subscription' | 'shop' | null;
+type Tab = 'discover' | 'bookings' | 'loyalty' | 'profile' | 'admin';
+type Modal =
+  | 'login'
+  | 'booking'
+  | 'rate'
+  | 'invite'
+  | 'reward'
+  | 'scan'
+  | 'subscription'
+  | 'shop'
+  | 'payment'
+  | null;
 const serviceNames: Record<string, string> = {
   cut: 'Coupe signature',
   beard: 'Taille de barbe',
@@ -92,6 +111,27 @@ export default function BarberApp() {
   const [shopArea, setShopArea] = useState('');
   const [shopAddress, setShopAddress] = useState('');
   const [staffEmail, setStaffEmail] = useState('');
+  const [plan, setPlan] = useState<Plan['id']>('month');
+  const [payMethod, setPayMethod] = useState<'d17' | 'cash'>('d17');
+  const [payNote, setPayNote] = useState('');
+  const [receipt, setReceipt] = useState<{
+    name: string;
+    preview: string;
+    base64: string;
+    contentType: string;
+  } | null>(null);
+  const [payments, setPayments] = useState<PaymentsPanel | null>(null);
+  const [adminData, setAdminData] = useState<AdminOverview | null>(null);
+  const [adminFilter, setAdminFilter] = useState<'pending' | 'approved' | 'rejected' | 'all'>(
+    'pending',
+  );
+  const [adminNote, setAdminNote] = useState('');
+  const [settingsForm, setSettingsForm] = useState({
+    d17Number: '',
+    rib: '',
+    accountName: '',
+    note: '',
+  });
   const [state, setState] = useState<State | null>(null);
   const [shops, setShops] = useState<Shop[]>([]);
   const [loading, setLoading] = useState(true);
@@ -273,6 +313,136 @@ export default function BarberApp() {
     }
     open('booking');
   }
+  const tnd = (millimes: number) =>
+    `${new Intl.NumberFormat('fr-TN', { minimumFractionDigits: 3 }).format(millimes / 1000)} DT`;
+  async function copyText(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setToast(s('Copié.', 'تم النسخ.'));
+    } catch {
+      setError(s('Copie impossible sur ce navigateur.', 'النسخ غير ممكن في هذا المتصفح.'));
+    }
+  }
+  async function submitPayment() {
+    if (!payments) return;
+    if (payMethod === 'd17' && !receipt) {
+      setError(s('Joignez la capture du paiement D17.', 'أرفق صورة دفع D17.'));
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await api('/payments', {
+        plan,
+        method: payMethod,
+        note: payNote,
+        receipt:
+          receipt && payMethod === 'd17'
+            ? { contentType: receipt.contentType, dataBase64: receipt.base64 }
+            : undefined,
+      });
+      setReceipt(null);
+      setPayNote('');
+      await refresh();
+      await loadPayments();
+      setToast(
+        s(
+          'Demande envoyée. L’administrateur vérifie votre paiement.',
+          'تم إرسال الطلب. المسؤول يتحقق من دفعك.',
+        ),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : s('Envoi impossible.', 'تعذّر الإرسال.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function decidePayment(id: string, decision: 'approve' | 'reject') {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/admin/requests/${id}/${decision}`, { note: adminNote });
+      setAdminNote('');
+      await loadAdmin(adminFilter);
+      await refresh();
+      setToast(
+        decision === 'approve'
+          ? s('Paiement validé, abonnement prolongé.', 'تم تأكيد الدفع وتمديد الاشتراك.')
+          : s('Demande refusée.', 'تم رفض الطلب.'),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : s('Action impossible.', 'تعذّرت العملية.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function savePaymentSettings() {
+    setBusy(true);
+    setError('');
+    try {
+      await api('/admin/settings', settingsForm);
+      await loadAdmin(adminFilter);
+      setToast(s('Coordonnées de paiement enregistrées.', 'تم حفظ معلومات الدفع.'));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : s('Enregistrement impossible.', 'تعذّر الحفظ.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+  const loadPayments = useCallback(async () => {
+    try {
+      const data = await api<PaymentsPanel>('/payments');
+      setPayments(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Paiement indisponible.');
+    }
+  }, []);
+  function openPayment() {
+    setError('');
+    setModal('payment');
+    void loadPayments();
+  }
+  async function readReceipt(file: File) {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError(s('Image JPEG, PNG ou WebP uniquement.', 'صورة JPEG أو PNG أو WebP فقط.'));
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setError(s('Le reçu doit faire moins de 3 Mo.', 'يجب أن يكون الإيصال أقل من 3 ميغابايت.'));
+      return;
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(new Error('read failed'));
+      reader.readAsDataURL(file);
+    });
+    setError('');
+    setReceipt({
+      name: file.name,
+      preview: dataUrl,
+      base64: dataUrl.split(',')[1] || '',
+      contentType: file.type,
+    });
+  }
+  const loadAdmin = useCallback(async (status: typeof adminFilter) => {
+    try {
+      const data = await api<AdminOverview>(`/admin/overview?status=${status}`);
+      setAdminData(data);
+      setSettingsForm({
+        d17Number: data.details.d17Number,
+        rib: data.details.rib,
+        accountName: data.details.accountName,
+        note: data.details.note,
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Tableau de bord indisponible.');
+    }
+  }, []);
+  useEffect(() => {
+    if (tab !== 'admin' || !state?.admin) return;
+    void loadAdmin(adminFilter);
+  }, [tab, state?.admin, adminFilter, loadAdmin]);
   async function switchMode(mode: 'customer' | 'barber') {
     if (!state || state.role === mode) return;
     await action(async () => {
@@ -339,6 +509,8 @@ export default function BarberApp() {
         { id: 'loyalty', icon: 'gift', label: 'Mes récompenses', arabic: 'مكافآتي' },
         { id: 'profile', icon: 'user', label: 'Mon profil', arabic: 'حسابي' },
       ];
+  if (state?.admin)
+    navItems.push({ id: 'admin', icon: 'shield', label: 'Administration', arabic: 'الإدارة' });
   function loyaltyCard(large = false) {
     return (
       <section className={`loyalty-card ${large ? 'large' : ''}`}>
@@ -461,13 +633,23 @@ export default function BarberApp() {
         <span className="eyebrow">{t('VOTRE SALON, BIENTÔT ICI', 'صالونك هنا قريبًا')}</span>
         <h2>{t('Tout est prêt. Il ne manque que vous.', 'كل شيء جاهز. لم يبقَ سواك.')}</h2>
         <p>
-          {t(
-            'Activez votre abonnement pour recevoir des réservations, gérer votre agenda et fidéliser vos clients.',
-            'فعّل اشتراكك لاستقبال الحجوزات وإدارة مواعيدك ومكافأة عملائك.',
-          )}
+          {state?.demo || !state
+            ? t(
+                'Activez votre abonnement pour recevoir des réservations, gérer votre agenda et fidéliser vos clients.',
+                'فعّل اشتراكك لاستقبال الحجوزات وإدارة مواعيدك ومكافأة عملائك.',
+              )
+            : t(
+                'Votre abonnement a expiré. Réglez-le par D17 ou en espèces, l’administrateur valide et votre agenda repart.',
+                'انتهى اشتراكك. ادفعه عبر D17 أو نقدًا، يؤكد المسؤول وتعود أجندتك للعمل.',
+              )}
         </p>
-        <button className="button primary" onClick={() => open('subscription')}>
-          {t('Découvrir mon espace', 'اكتشف مساحتك')}
+        <button
+          className="button primary"
+          onClick={() => (state?.demo || !state ? open('subscription') : openPayment())}
+        >
+          {state?.demo || !state
+            ? t('Découvrir mon espace', 'اكتشف مساحتك')
+            : t('Détails de paiement', 'تفاصيل الدفع')}
           <Icon name="right" size={16} />
         </button>
         <small>
@@ -489,9 +671,7 @@ export default function BarberApp() {
       <div className="demo-strip">
         <span className="demo-dot" />
         {t('Un petit aperçu. Une grande envie de revenir.', 'لمحة صغيرة، ورغبة كبيرة في العودة.')}
-        <span className="demo-label">
-          {t('BARBER · TUNISIE', 'حلاق · تونس')}
-        </span>
+        <span className="demo-label">{t('BARBER · TUNISIE', 'حلاق · تونس')}</span>
       </div>
       <header className="header">
         <div className="header-inner">
@@ -519,6 +699,16 @@ export default function BarberApp() {
             ))}
           </nav>
           <div className="header-actions">
+            {state?.admin && (
+              <button
+                className="admin-shortcut"
+                onClick={() => navigate('admin')}
+                aria-label={s('Tableau de bord administrateur', 'لوحة الإدارة')}
+              >
+                <Icon name="shield" size={16} />
+                <span>{t('Admin', 'الإدارة')}</span>
+              </button>
+            )}
             {state && (
               <div
                 className="space-switch"
@@ -712,7 +902,11 @@ export default function BarberApp() {
                     </span>
                   </div>
                 </section>
-                <div id="services-showcase" className="barber-services-row" style={{ marginTop: 18 }}>
+                <div
+                  id="services-showcase"
+                  className="barber-services-row"
+                  style={{ marginTop: 18 }}
+                >
                   <div>
                     <span className="eyebrow">
                       <span className="tiny-rule" />
@@ -720,7 +914,9 @@ export default function BarberApp() {
                     </span>
                     <h2 style={{ fontSize: '1.35rem', margin: '6px 0 8px' }}>
                       {t('Plus qu’une coupe,', 'أكثر من مجرد حلاقة،')}{' '}
-                      <span style={{ color: '#b91c1c' }}>{t('un style de vie.', 'أسلوب حياة.')}</span>
+                      <span style={{ color: '#b91c1c' }}>
+                        {t('un style de vie.', 'أسلوب حياة.')}
+                      </span>
                     </h2>
                     <p style={{ fontSize: '0.88rem', opacity: 0.8 }}>
                       {t(
@@ -730,12 +926,18 @@ export default function BarberApp() {
                     </p>
                   </div>
                   <div className="barber-service-card">
-                    <img src="/images/service-cut.jpg" alt={s('Coupe classique', 'حلاقة كلاسيكية')} />
+                    <img
+                      src="/images/service-cut.jpg"
+                      alt={s('Coupe classique', 'حلاقة كلاسيكية')}
+                    />
                     <strong>{t('Coupe classique', 'حلاقة كلاسيكية')}</strong>
                     <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
                   <div className="barber-service-card">
-                    <img src="/images/service-beard.jpg" alt={s('Taille de barbe', 'تشذيب اللحية')} />
+                    <img
+                      src="/images/service-beard.jpg"
+                      alt={s('Taille de barbe', 'تشذيب اللحية')}
+                    />
                     <strong>{t('Taille de barbe', 'تشذيب اللحية')}</strong>
                     <small>{t('20 min', '20 دقيقة')}</small>
                   </div>
@@ -745,7 +947,10 @@ export default function BarberApp() {
                     <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
                   <div className="barber-service-card">
-                    <img src="/images/service-facial.jpg" alt={s('Soin du visage', 'العناية بالبشرة')} />
+                    <img
+                      src="/images/service-facial.jpg"
+                      alt={s('Soin du visage', 'العناية بالبشرة')}
+                    />
                     <strong>{t('Soin du visage', 'العناية بالبشرة')}</strong>
                     <small>{t('30 min', '30 دقيقة')}</small>
                   </div>
@@ -1448,6 +1653,199 @@ export default function BarberApp() {
             )}
           </>
         )}
+        {tab === 'admin' && (
+          <>
+            {!state?.admin ? (
+              guestGate('Cette page est réservée à l’administration.', 'هذه الصفحة مخصّصة للإدارة.')
+            ) : (
+              <>
+                <div className="view-heading">
+                  <span className="eyebrow">{t('CONTRÔLE DU SERVICE', 'إدارة الخدمة')}</span>
+                  <h1>{t('Paiements et abonnements.', 'المدفوعات والاشتراكات.')}</h1>
+                </div>
+                <div className="admin-stats">
+                  <div className="admin-stat">
+                    <span>{t('En attente', 'قيد الانتظار')}</span>
+                    <strong>{adminData?.stats.pending ?? '—'}</strong>
+                  </div>
+                  <div className="admin-stat">
+                    <span>{t('Validés', 'مؤكدة')}</span>
+                    <strong>{adminData?.stats.approved ?? '—'}</strong>
+                  </div>
+                  <div className="admin-stat">
+                    <span>{t('Encaissé', 'المحصّل')}</span>
+                    <strong>{adminData ? `${adminData.stats.collected} DT` : '—'}</strong>
+                  </div>
+                </div>
+                <div className="filter-row">
+                  {(
+                    [
+                      ['pending', s('En attente', 'قيد الانتظار')],
+                      ['approved', s('Validés', 'مؤكدة')],
+                      ['rejected', s('Refusés', 'مرفوضة')],
+                      ['all', s('Tout', 'الكل')],
+                    ] as const
+                  ).map(([value, label]) => (
+                    <button
+                      key={value}
+                      className={`chip ${adminFilter === value ? 'active' : ''}`}
+                      onClick={() => setAdminFilter(value)}
+                    >
+                      <Bidi text={label} />
+                    </button>
+                  ))}
+                </div>
+
+                {!adminData ? (
+                  <p className="small-note">{t('Chargement…', 'جار التحميل…')}</p>
+                ) : adminData.requests.length === 0 ? (
+                  <section className="preferences-card">
+                    <p className="small-note">
+                      {t('Aucune demande dans ce filtre.', 'لا توجد طلبات في هذا التصنيف.')}
+                    </p>
+                  </section>
+                ) : (
+                  <div className="admin-requests">
+                    {adminData.requests.map((item) => (
+                      <article className={`admin-request ${item.status}`} key={item.id}>
+                        <header>
+                          <div>
+                            <strong>{item.shopName}</strong>
+                            <small>
+                              <Bidi text={item.ownerName} /> · <Bidi text={item.ownerEmail ?? ''} />
+                            </small>
+                          </div>
+                          <span className={`status-pill ${item.status}`}>
+                            {item.status === 'pending'
+                              ? t('En attente', 'قيد الانتظار')
+                              : item.status === 'approved'
+                                ? t('Validé', 'مؤكد')
+                                : t('Refusé', 'مرفوض')}
+                          </span>
+                        </header>
+                        <div className="admin-request-meta">
+                          <span>
+                            {item.amount} DT ·{' '}
+                            {item.method === 'd17' ? 'D17' : t('Espèces', 'نقدًا')}
+                          </span>
+                          <span>
+                            {new Intl.DateTimeFormat('fr-FR', {
+                              day: '2-digit',
+                              month: 'short',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            }).format(new Date(item.createdAt))}
+                          </span>
+                        </div>
+                        {item.note ? <p className="small-note">{item.note}</p> : null}
+                        {item.receiptId ? (
+                          <a
+                            className="admin-receipt"
+                            href={`/api/receipts/${item.receiptId}`}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            <img
+                              src={`/api/receipts/${item.receiptId}`}
+                              alt={s('Reçu de paiement', 'إيصال الدفع')}
+                            />
+                            <span>{t('Ouvrir le reçu', 'فتح الإيصال')}</span>
+                          </a>
+                        ) : null}
+                        {item.status === 'pending' ? (
+                          <div className="admin-actions">
+                            <input
+                              value={adminNote}
+                              placeholder={s(
+                                'Motif / note (optionnel)',
+                                'السبب / ملاحظة (اختياري)',
+                              )}
+                              aria-label={s('Note de décision', 'ملاحظة القرار')}
+                              onChange={(e) => setAdminNote(e.target.value)}
+                            />
+                            <button
+                              className="button primary"
+                              disabled={busy}
+                              onClick={() => decidePayment(item.id, 'approve')}
+                            >
+                              <Icon name="check" size={16} />
+                              {t('Accepter', 'قبول')}
+                            </button>
+                            <button
+                              className="button ink"
+                              disabled={busy}
+                              onClick={() => decidePayment(item.id, 'reject')}
+                            >
+                              <Icon name="close" size={16} />
+                              {t('Refuser', 'رفض')}
+                            </button>
+                          </div>
+                        ) : item.adminNote ? (
+                          <p className="small-note">
+                            {t('Note', 'ملاحظة')} : <Bidi text={item.adminNote} />
+                          </p>
+                        ) : null}
+                      </article>
+                    ))}
+                  </div>
+                )}
+
+                <section className="preferences-card">
+                  <h2>{t('Coordonnées de paiement', 'معلومات الدفع')}</h2>
+                  <p className="small-note">
+                    {t(
+                      'Ce que les salons voient pour payer par D17 ou par virement.',
+                      'ما يراه الصالون للدفع عبر D17 أو التحويل.',
+                    )}
+                  </p>
+                  <div className="settings-grid">
+                    <input
+                      value={settingsForm.d17Number}
+                      placeholder={s('Numéro D17', 'رقم D17')}
+                      aria-label={s('Numéro D17', 'رقم D17')}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, d17Number: e.target.value })
+                      }
+                    />
+                    <input
+                      value={settingsForm.rib}
+                      placeholder={s('RIB (20 chiffres)', 'RIB (20 رقمًا)')}
+                      aria-label={s('RIB', 'RIB')}
+                      onChange={(e) => setSettingsForm({ ...settingsForm, rib: e.target.value })}
+                    />
+                    <input
+                      value={settingsForm.accountName}
+                      placeholder={s('Nom du bénéficiaire', 'اسم المستفيد')}
+                      aria-label={s('Nom du bénéficiaire', 'اسم المستفيد')}
+                      onChange={(e) =>
+                        setSettingsForm({ ...settingsForm, accountName: e.target.value })
+                      }
+                    />
+                    <input
+                      value={settingsForm.note}
+                      placeholder={s('Consigne affichée aux salons', 'تعليمة تظهر للصالونات')}
+                      aria-label={s('Consigne', 'تعليمة')}
+                      onChange={(e) => setSettingsForm({ ...settingsForm, note: e.target.value })}
+                    />
+                  </div>
+                  <button
+                    className="button primary full"
+                    disabled={busy}
+                    onClick={savePaymentSettings}
+                  >
+                    {t('Enregistrer', 'حفظ')}
+                  </button>
+                  <p className="small-note">
+                    {t(
+                      `Reçus conservés 3 mois puis supprimés · stockage ${adminData?.receiptStorage === 'blob' ? 'Vercel Blob' : 'base de données'}`,
+                      `تُحفظ الإيصالات 3 أشهر ثم تُحذف · التخزين ${adminData?.receiptStorage === 'blob' ? 'Vercel Blob' : 'قاعدة البيانات'}`,
+                    )}
+                  </p>
+                </section>
+              </>
+            )}
+          </>
+        )}
         {tab === 'profile' && (
           <>
             <div className="view-heading">
@@ -1477,9 +1875,7 @@ export default function BarberApp() {
                           state.shop
                             ? `${state.shop.name} · ${state.shop.area}`
                             : 'Pas encore de salon',
-                          state.shop
-                            ? `${state.shop.name} · ${state.shop.area}`
-                            : 'لا صالون بعد',
+                          state.shop ? `${state.shop.name} · ${state.shop.area}` : 'لا صالون بعد',
                         )
                       : t('Membre du club des bien coiffés', 'عضو نادي الأناقة')}
                   </p>
@@ -1531,138 +1927,182 @@ export default function BarberApp() {
                 <section className="preferences-card shop-card">
                   <h2>{t('Mon salon.', 'صالوني.')}</h2>
                   {state.shop ? (
-                      <>
-                        <div className="preference-row">
-                          <div>
-                            <Icon name="pin" />
-                            <span>
-                              <strong>{state.shop.name}</strong>
-                              <small>
-                                {state.shop.area} · {state.shop.address}
-                              </small>
-                            </span>
+                    <>
+                      <div className="preference-row">
+                        <div>
+                          <Icon name="pin" />
+                          <span>
+                            <strong>{state.shop.name}</strong>
+                            <small>
+                              {state.shop.area} · {state.shop.address}
+                            </small>
+                          </span>
+                        </div>
+                      </div>
+                      <p className="small-note">
+                        {t(
+                          'Votre salon est en ligne. Les réservations arrivent dans votre agenda.',
+                          'صالونك متاح الآن، والحجوزات تصل إلى أجندتك.',
+                        )}
+                      </p>
+                      <a className="button outline full" href={`/salons/${state.shop.slug}`}>
+                        {t('Voir la page du salon', 'زر صفحة الصالون')}
+                        <Icon name="right" size={16} />
+                      </a>
+                      {state.shop.team && state.shop.team.length > 0 && (
+                        <div className="team-list">
+                          <h3>{t('L’équipe', 'الفريق')}</h3>
+                          {state.shop.team.map((member) => (
+                            <div className="team-row" key={`${member.name}-${member.email}`}>
+                              <span className="team-avatar">
+                                {member.name.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span>
+                                <strong>{member.name}</strong>
+                                <small>{member.email || '—'}</small>
+                              </span>
+                              <em>
+                                {member.role === 'owner'
+                                  ? t('Propriétaire', 'المالك')
+                                  : t('Barbier', 'حلّاق')}
+                              </em>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {state.shop.role !== 'staff' && (
+                        <div className="team-invite">
+                          <h3>{t('Ajouter un barbier', 'أضف حلّاقًا')}</h3>
+                          <p className="small-note">
+                            {t(
+                              'Deux barbiers, un seul agenda. Votre collègue garde son propre espace client pour réserver chez vous.',
+                              'حلّاقان وأجندة واحدة. زميلك يحتفظ بفضاء عميل خاص به ليحجز عندك.',
+                            )}
+                          </p>
+                          <div className="team-invite-row">
+                            <input
+                              type="email"
+                              value={staffEmail}
+                              placeholder={s('collegue@gmail.com', 'زميل@gmail.com')}
+                              aria-label={s('Adresse Google du collègue', 'بريد الزميل')}
+                              onChange={(e) => setStaffEmail(e.target.value)}
+                            />
+                            <button
+                              className="button ink"
+                              disabled={busy || !staffEmail.includes('@')}
+                              onClick={() =>
+                                action(async () => {
+                                  await api('/shops/staff', { email: staffEmail.trim() });
+                                  setStaffEmail('');
+                                  await refresh();
+                                  setToast(
+                                    s(
+                                      'Collègue ajouté. Il voit l’agenda en passant dans l’espace salon.',
+                                      'تمت إضافة الزميل. سيرى الأجندة في فضاء الصالون.',
+                                    ),
+                                  );
+                                })
+                              }
+                            >
+                              {t('Ajouter', 'أضف')}
+                            </button>
                           </div>
                         </div>
-                        <p className="small-note">
-                          {t(
-                            'Votre salon est en ligne. Les réservations arrivent dans votre agenda.',
-                            'صالونك متاح الآن، والحجوزات تصل إلى أجندتك.',
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="small-note">
+                        {t(
+                          'Coiffeur de métier ? Ouvrez votre salon en trois champs : nom, quartier, adresse. Il rejoint le catalogue et ses réservations arrivent dans votre agenda.',
+                          'حلّاق محترف؟ افتح صالونك بثلاثة حقول: الاسم، الحي، العنوان. ينضم إلى الكتالوج وتصل حجوزاته إلى أجندتك.',
+                        )}
+                      </p>
+                      {state.demo ? (
+                        <button
+                          className="google-button"
+                          onClick={() => window.location.assign('/api/auth/google/start')}
+                        >
+                          <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+                            <path
+                              fill="#4285F4"
+                              d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.4a5.5 5.5 0 0 1-2.4 3.6v3h3.9c2.3-2.1 3.6-5.2 3.6-8.8Z"
+                            />
+                            <path
+                              fill="#34A853"
+                              d="M12 24c3.2 0 5.9-1.1 7.9-2.9l-3.9-3c-1.1.7-2.4 1.1-4 1.1-3.1 0-5.7-2.1-6.6-4.9H1.4v3.1A12 12 0 0 0 12 24Z"
+                            />
+                            <path
+                              fill="#FBBC05"
+                              d="M5.4 14.3a7.2 7.2 0 0 1 0-4.6V6.6H1.4a12 12 0 0 0 0 10.8l4-3.1Z"
+                            />
+                            <path
+                              fill="#EA4335"
+                              d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4A12 12 0 0 0 1.4 6.6l4 3.1C6.3 6.9 8.9 4.8 12 4.8Z"
+                            />
+                          </svg>
+                          {t('Continuer avec Google', 'المتابعة عبر Google')}
+                        </button>
+                      ) : (
+                        <button
+                          className="button primary full"
+                          disabled={busy}
+                          onClick={() => {
+                            setError('');
+                            open('shop');
+                          }}
+                        >
+                          <Icon name="sparkles" size={16} />
+                          {t('Ouvrir mon salon', 'افتح صالوني')}
+                        </button>
+                      )}
+                    </>
+                  )}
+                </section>
+                {state.shop && !state.demo && (
+                  <section className="preferences-card billing-card">
+                    <h2>{t('Abonnement', 'الاشتراك')}</h2>
+                    <div className={`billing-status ${state.subscription?.active ? 'ok' : 'due'}`}>
+                      <span className="billing-dot" />
+                      <strong>
+                        {state.subscription?.active ? t('Actif', 'نشط') : t('À régler', 'مستحق')}
+                      </strong>
+                      <span>
+                        {state.subscription?.until
+                          ? new Intl.DateTimeFormat(ar ? 'ar-TN' : 'fr-FR', {
+                              day: '2-digit',
+                              month: 'short',
+                              year: 'numeric',
+                            }).format(new Date(state.subscription.until))
+                          : t('Aucune échéance', 'بدون تاريخ')}
+                      </span>
+                    </div>
+                    <p className="small-note">
+                      {state.subscription?.active
+                        ? t(
+                            `Il reste ${state.subscription.daysLeft} jour(s). Payer maintenant ajoute la durée à la suite.`,
+                            `بقي ${state.subscription.daysLeft} يومًا. الدفع الآن يضيف المدة بعدها.`,
+                          )
+                        : t(
+                            'Votre agenda reprend dès que l’administrateur valide le paiement.',
+                            'تستأنف أجندتك بمجرد أن يؤكد المسؤول الدفع.',
                           )}
-                        </p>
-                        <a className="button outline full" href={`/salons/${state.shop.slug}`}>
-                          {t('Voir la page du salon', 'زر صفحة الصالون')}
-                          <Icon name="right" size={16} />
-                        </a>
-                        {state.shop.team && state.shop.team.length > 0 && (
-                          <div className="team-list">
-                            <h3>{t('L’équipe', 'الفريق')}</h3>
-                            {state.shop.team.map((member) => (
-                              <div className="team-row" key={`${member.name}-${member.email}`}>
-                                <span className="team-avatar">
-                                  {member.name.slice(0, 1).toUpperCase()}
-                                </span>
-                                <span>
-                                  <strong>{member.name}</strong>
-                                  <small>{member.email || '—'}</small>
-                                </span>
-                                <em>
-                                  {member.role === 'owner'
-                                    ? t('Propriétaire', 'المالك')
-                                    : t('Barbier', 'حلّاق')}
-                                </em>
-                              </div>
-                            ))}
-                          </div>
+                    </p>
+                    <button className="button primary full" onClick={openPayment} disabled={busy}>
+                      <Icon name="card" size={16} />
+                      {t('Détails de paiement', 'تفاصيل الدفع')}
+                    </button>
+                    {state.pendingPayment && (
+                      <p className="small-note pending-note">
+                        <Icon name="clock" size={14} />
+                        {t(
+                          'Demande envoyée. L’administrateur vérifie le paiement.',
+                          'تم إرسال الطلب. المسؤول يتحقق من الدفع.',
                         )}
-                        {state.shop.role !== 'staff' && (
-                          <div className="team-invite">
-                            <h3>{t('Ajouter un barbier', 'أضف حلّاقًا')}</h3>
-                            <p className="small-note">
-                              {t(
-                                'Deux barbiers, un seul agenda. Votre collègue garde son propre espace client pour réserver chez vous.',
-                                'حلّاقان وأجندة واحدة. زميلك يحتفظ بفضاء عميل خاص به ليحجز عندك.',
-                              )}
-                            </p>
-                            <div className="team-invite-row">
-                              <input
-                                type="email"
-                                value={staffEmail}
-                                placeholder={s('collegue@gmail.com', 'زميل@gmail.com')}
-                                aria-label={s('Adresse Google du collègue', 'بريد الزميل')}
-                                onChange={(e) => setStaffEmail(e.target.value)}
-                              />
-                              <button
-                                className="button ink"
-                                disabled={busy || !staffEmail.includes('@')}
-                                onClick={() =>
-                                  action(async () => {
-                                    await api('/shops/staff', { email: staffEmail.trim() });
-                                    setStaffEmail('');
-                                    await refresh();
-                                    setToast(
-                                      s(
-                                        'Collègue ajouté. Il voit l’agenda en passant dans l’espace salon.',
-                                        'تمت إضافة الزميل. سيرى الأجندة في فضاء الصالون.',
-                                      ),
-                                    );
-                                  })
-                                }
-                              >
-                                {t('Ajouter', 'أضف')}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <p className="small-note">
-                          {t(
-                            'Coiffeur de métier ? Ouvrez votre salon en trois champs : nom, quartier, adresse. Il rejoint le catalogue et ses réservations arrivent dans votre agenda.',
-                            'حلّاق محترف؟ افتح صالونك بثلاثة حقول: الاسم، الحي، العنوان. ينضم إلى الكتالوج وتصل حجوزاته إلى أجندتك.',
-                          )}
-                        </p>
-                        {state.demo ? (
-                          <button
-                            className="google-button"
-                            onClick={() => window.location.assign('/api/auth/google/start')}
-                          >
-                            <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
-                              <path
-                                fill="#4285F4"
-                                d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.4a5.5 5.5 0 0 1-2.4 3.6v3h3.9c2.3-2.1 3.6-5.2 3.6-8.8Z"
-                              />
-                              <path
-                                fill="#34A853"
-                                d="M12 24c3.2 0 5.9-1.1 7.9-2.9l-3.9-3c-1.1.7-2.4 1.1-4 1.1-3.1 0-5.7-2.1-6.6-4.9H1.4v3.1A12 12 0 0 0 12 24Z"
-                              />
-                              <path
-                                fill="#FBBC05"
-                                d="M5.4 14.3a7.2 7.2 0 0 1 0-4.6V6.6H1.4a12 12 0 0 0 0 10.8l4-3.1Z"
-                              />
-                              <path
-                                fill="#EA4335"
-                                d="M12 4.8c1.8 0 3.3.6 4.6 1.8l3.4-3.4A12 12 0 0 0 1.4 6.6l4 3.1C6.3 6.9 8.9 4.8 12 4.8Z"
-                              />
-                            </svg>
-                            {t('Continuer avec Google', 'المتابعة عبر Google')}
-                          </button>
-                        ) : (
-                          <button
-                            className="button primary full"
-                            disabled={busy}
-                            onClick={() => {
-                              setError('');
-                              open('shop');
-                            }}
-                          >
-                            <Icon name="sparkles" size={16} />
-                            {t('Ouvrir mon salon', 'افتح صالوني')}
-                          </button>
-                        )}
-                      </>
+                      </p>
                     )}
                   </section>
+                )}
                 <section className="preferences-card">
                   <h2>{t('À votre façon.', 'على ذوقك.')}</h2>
                   <div className="preference-row">
@@ -1814,9 +2254,11 @@ export default function BarberApp() {
                         ? t('Valider une coupe offerte.', 'تأكيد حلاقة مجانية.')
                         : modal === 'subscription'
                           ? t('Votre prochain chapitre.', 'فصلك القادم.')
-                          : modal === 'shop'
-                            ? t('Ouvrez votre salon.', 'افتح صالونك.')
-                          : t('Les nouvelles du salon.', 'أخبار الصالون.')
+                          : modal === 'payment'
+                            ? t('Détails du paiement.', 'تفاصيل الدفع.')
+                            : modal === 'shop'
+                              ? t('Ouvrez votre salon.', 'افتح صالونك.')
+                              : t('Les nouvelles du salon.', 'أخبار الصالون.')
           }
           onClose={() => {
             if (!busy) {
@@ -1955,7 +2397,6 @@ export default function BarberApp() {
                           <Bidi text={(ar ? serviceArabic : serviceNames)[id]} />
                           <small>{id === 'cut' ? '30' : id === 'beard' ? '20' : '50'} min</small>
                         </span>
-
                       </label>
                     ))}
                   </div>
@@ -2264,6 +2705,220 @@ export default function BarberApp() {
               </p>
             </form>
           )}
+          {modal === 'payment' && (
+            <>
+              {!payments ? (
+                <p className="dialog-description">
+                  {t('Chargement du paiement…', 'جار تحميل الدفع…')}
+                </p>
+              ) : (
+                <>
+                  <div className={`billing-status ${payments.subscription.active ? 'ok' : 'due'}`}>
+                    <span className="billing-dot" />
+                    <strong>
+                      {payments.subscription.active
+                        ? t('Abonnement actif', 'اشتراك نشط')
+                        : t('À régler', 'مستحق')}
+                    </strong>
+                    <span>
+                      {payments.subscription.until
+                        ? `${payments.subscription.daysLeft} j`
+                        : t('Aucune échéance', 'بدون تاريخ')}
+                    </span>
+                  </div>
+
+                  <div className="plan-grid">
+                    {payments.plans.map((item) => (
+                      <button
+                        key={item.id}
+                        className={`plan-card ${plan === item.id ? 'selected' : ''}`}
+                        onClick={() => setPlan(item.id)}
+                        aria-pressed={plan === item.id}
+                      >
+                        <strong>{item.label}</strong>
+                        <span className="plan-price">{tnd(item.millimes)}</span>
+                        <small>{t(`${item.days} jours`, `${item.days} يومًا`)}</small>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="method-toggle">
+                    <button
+                      className={payMethod === 'd17' ? 'active' : ''}
+                      onClick={() => setPayMethod('d17')}
+                    >
+                      <Icon name="card" size={16} />
+                      D17
+                    </button>
+                    <button
+                      className={payMethod === 'cash' ? 'active' : ''}
+                      onClick={() => setPayMethod('cash')}
+                    >
+                      <Icon name="receipt" size={16} />
+                      {t('Espèces', 'نقدًا')}
+                    </button>
+                  </div>
+
+                  {payMethod === 'd17' ? (
+                    <div className="pay-details">
+                      {payments.details.d17Number ? (
+                        <div className="pay-detail-row">
+                          <span>D17</span>
+                          <strong>{payments.details.d17Number}</strong>
+                          <button
+                            className="chip"
+                            onClick={() => copyText(payments.details.d17Number)}
+                          >
+                            {t('Copier', 'نسخ')}
+                          </button>
+                        </div>
+                      ) : null}
+                      {payments.details.rib ? (
+                        <div className="pay-detail-row">
+                          <span>RIB</span>
+                          <strong>{payments.details.rib}</strong>
+                          <button className="chip" onClick={() => copyText(payments.details.rib)}>
+                            {t('Copier', 'نسخ')}
+                          </button>
+                        </div>
+                      ) : null}
+                      {payments.details.accountName ? (
+                        <div className="pay-detail-row">
+                          <span>{t('Bénéficiaire', 'المستفيد')}</span>
+                          <strong>{payments.details.accountName}</strong>
+                        </div>
+                      ) : null}
+                      {payments.details.note ? (
+                        <p className="small-note">{payments.details.note}</p>
+                      ) : null}
+                      {!payments.details.d17Number && !payments.details.rib ? (
+                        <p className="small-note">
+                          {t(
+                            'Les coordonnées D17 arrivent ici dès que l’administrateur les enregistre.',
+                            'ستظهر معلومات D17 هنا بمجرد أن يسجّلها المسؤول.',
+                          )}
+                        </p>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <div className="pay-details">
+                      <p className="small-note">
+                        {t(
+                          'Remettez les espèces au salon, puis envoyez la demande. L’administrateur valide et votre abonnement démarre.',
+                          'سلّم المبلغ نقدًا في الصالون ثم أرسل الطلب. يؤكد المسؤول ويبدأ اشتراكك.',
+                        )}
+                      </p>
+                    </div>
+                  )}
+
+                  <label className={`upload-zone ${receipt ? 'has-file' : ''}`}>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) void readReceipt(file);
+                      }}
+                    />
+                    {receipt ? (
+                      <>
+                        <img className="receipt-preview" src={receipt.preview} alt="" />
+                        <span className="upload-label">
+                          <Icon name="check" size={15} />
+                          <Bidi text={receipt.name} />
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="upload" size={22} />
+                        <span className="upload-label">
+                          {payMethod === 'd17'
+                            ? t('Joindre la capture D17', 'أرفق صورة D17')
+                            : t('Joindre un reçu (optionnel)', 'أرفق إيصالًا (اختياري)')}
+                        </span>
+                        <small>
+                          {t('JPEG, PNG ou WebP · 3 Mo max', 'JPEG أو PNG أو WebP · 3 ميغا')}
+                        </small>
+                      </>
+                    )}
+                  </label>
+
+                  <textarea
+                    className="pay-note"
+                    value={payNote}
+                    maxLength={280}
+                    placeholder={s('Référence du paiement, précision…', 'مرجع الدفع، توضيح…')}
+                    aria-label={s('Note pour l’administrateur', 'ملاحظة للمسؤول')}
+                    onChange={(e) => setPayNote(e.target.value)}
+                  />
+
+                  <button
+                    className="button primary full"
+                    disabled={
+                      busy ||
+                      payments.pending ||
+                      (payMethod === 'd17' &&
+                        !receipt &&
+                        !payments.details.d17Number &&
+                        !payments.details.rib)
+                    }
+                    onClick={submitPayment}
+                  >
+                    <Icon name="check" size={16} />
+                    {t('Envoyer la demande', 'إرسال الطلب')}
+                  </button>
+                  {payments.pending ? (
+                    <p className="notice">
+                      {t(
+                        'Une demande est déjà en attente. Vous pouvez la remplacer dès que l’administrateur l’a traitée.',
+                        'هناك طلب قيد الانتظار. يمكنك إرسال طلب آخر بعد معالجة المسؤول له.',
+                      )}
+                    </p>
+                  ) : null}
+
+                  {payments.requests.length > 0 && (
+                    <div className="request-list">
+                      <h3>{t('Vos demandes', 'طلباتك')}</h3>
+                      {payments.requests.map((item) => (
+                        <div className="request-row" key={item.id}>
+                          <span className={`status-dot ${item.status}`} />
+                          <div>
+                            <strong>
+                              {item.amount} DT ·{' '}
+                              {item.method === 'd17' ? 'D17' : t('Espèces', 'نقدًا')}
+                            </strong>
+                            <small>
+                              {new Intl.DateTimeFormat(ar ? 'ar-TN' : 'fr-FR', {
+                                day: '2-digit',
+                                month: 'short',
+                              }).format(new Date(item.createdAt))}
+                              {' · '}
+                              {item.status === 'pending'
+                                ? t('en attente', 'قيد الانتظار')
+                                : item.status === 'approved'
+                                  ? t('validé', 'مؤكد')
+                                  : t('refusé', 'مرفوض')}
+                            </small>
+                            {item.adminNote ? <p className="small-note">{item.adminNote}</p> : null}
+                          </div>
+                          {item.receiptId ? (
+                            <a
+                              className="receipt-link"
+                              href={`/api/receipts/${item.receiptId}`}
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              <Icon name="receipt" size={16} />
+                            </a>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
           {modal === 'shop' && (
             <>
               <p className="dialog-description">
@@ -2368,8 +3023,8 @@ export default function BarberApp() {
               </ul>
               <div className="notice">
                 {t(
-                  'La tarification et les paiements ne sont pas activés dans cette pré-release. Aucun abonnement ne sera facturé.',
-                  'الأسعار والمدفوعات غير مفعّلة في هذه النسخة. لن يتم تحصيل أي اشتراك.',
+                  'Aperçu de démonstration : rien n’est facturé. Un vrai salon règle son abonnement par D17 ou en espèces depuis « Détails de paiement ».',
+                  'عرض تجريبي: لا يوجد أي تحصيل. الصالون الحقيقي يدفع اشتراكه عبر D17 أو نقدًا من «تفاصيل الدفع».',
                 )}
               </div>
               <button
