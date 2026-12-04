@@ -4,6 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { randomBytes, randomUUID, createHmac } from 'node:crypto';
 import { Pool } from 'pg';
+import { json, urlencoded } from 'express';
 import { del, put } from '@vercel/blob';
 import { shops, services } from './catalog';
 import {
@@ -1178,7 +1179,10 @@ class ApiController {
 @Module({ controllers: [ApiController] })
 export class AppModule {}
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { bodyParser: true });
+  // Receipts travel as base64 inside JSON: the default 100 kb parser would reject them.
+  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  app.use(json({ limit: '6mb' }));
+  app.use(urlencoded({ extended: true, limit: '6mb' }));
   app.enableShutdownHooks();
   await app.listen(Number(process.env.API_PORT || 4000), '0.0.0.0');
 }

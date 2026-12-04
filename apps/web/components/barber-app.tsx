@@ -102,6 +102,24 @@ function Dialog({
     </dialog>
   );
 }
+/** Phone screenshots are huge; a receipt only needs to stay readable. */
+async function shrinkImage(dataUrl: string): Promise<string> {
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const element = new Image();
+    element.onload = () => resolve(element);
+    element.onerror = () => reject(new Error('image'));
+    element.src = dataUrl;
+  });
+  const scale = Math.min(1, 1600 / Math.max(image.width, image.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(image.width * scale);
+  canvas.height = Math.round(image.height * scale);
+  const context = canvas.getContext('2d');
+  if (!context) return dataUrl;
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
+
 export default function BarberApp() {
   const [lang, setLang] = useState<'fr' | 'ar'>('fr');
   const [dark, setDark] = useState(false);
@@ -411,18 +429,23 @@ export default function BarberApp() {
       setError(s('Le reçu doit faire moins de 3 Mo.', 'يجب أن يكون الإيصال أقل من 3 ميغابايت.'));
       return;
     }
-    const dataUrl = await new Promise<string>((resolve, reject) => {
+    const raw = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result));
       reader.onerror = () => reject(new Error('read failed'));
       reader.readAsDataURL(file);
     });
+    const dataUrl = raw.length > 2_400_000 ? await shrinkImage(raw) : raw;
+    if (dataUrl.length > 4_200_000) {
+      setError(s('Image trop lourde, reprenez la capture.', 'الصورة كبيرة جدًا، أعد التقاطها.'));
+      return;
+    }
     setError('');
     setReceipt({
       name: file.name,
       preview: dataUrl,
       base64: dataUrl.split(',')[1] || '',
-      contentType: file.type,
+      contentType: dataUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg',
     });
   }
   const loadAdmin = useCallback(async (status: typeof adminFilter) => {
