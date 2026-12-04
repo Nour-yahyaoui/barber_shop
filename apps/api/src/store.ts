@@ -1,5 +1,14 @@
 import type { Booking, World } from './domain';
 import { shops as catalogShops, services as catalogServices } from './catalog';
+import {
+  CODE_TO_REQUEST_STATUS,
+  PLANS,
+  REQUEST_STATUS_TO_CODE,
+  TRIAL_DAYS,
+  type PaymentMethod,
+  type PlanId,
+  type RequestStatus,
+} from './payments';
 
 /** Minimal surface shared by a `pg` Pool and PGlite in tests. */
 export type QueryFn = <T = Record<string, unknown>>(
@@ -103,6 +112,12 @@ export async function ensureSchema(db: Db): Promise<void> {
      )`,
   );
   await db.query('ALTER TABLE barber.shops ADD COLUMN IF NOT EXISTS area text');
+  // Salons opened before billing existed get the same trial as a new one, not a lockout.
+  await db.query(
+    `UPDATE barber.shops SET subscribed_until = now() + ($1::int * interval '1 day')
+     WHERE subscribed_until IS NULL`,
+    [TRIAL_DAYS],
+  );
   await db.query('ALTER TABLE barber.users ADD COLUMN IF NOT EXISTS email text');
   await db.query(
     `CREATE TABLE IF NOT EXISTS barber.memberships (
@@ -118,6 +133,49 @@ export async function ensureSchema(db: Db): Promise<void> {
   await db.query('CREATE INDEX IF NOT EXISTS memberships_user_idx ON barber.memberships (user_id)');
   await db.query(
     'CREATE INDEX IF NOT EXISTS bookings_customer_idx ON barber.bookings (customer_id, starts_at DESC)',
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.receipts (
+       id uuid PRIMARY KEY,
+       shop_id uuid NOT NULL REFERENCES barber.shops(id),
+       user_id uuid NOT NULL REFERENCES barber.users(id),
+       mime text NOT NULL,
+       bytes integer NOT NULL,
+       storage text NOT NULL,
+       url text,
+       data bytea,
+       created_at timestamptz NOT NULL DEFAULT now()
+     )`,
+  );
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.payment_requests (
+       id uuid PRIMARY KEY,
+       shop_id uuid NOT NULL REFERENCES barber.shops(id),
+       user_id uuid NOT NULL REFERENCES barber.users(id),
+       plan text NOT NULL,
+       method text NOT NULL,
+       amount_millimes integer NOT NULL,
+       note text,
+       receipt_id uuid REFERENCES barber.receipts(id) ON DELETE SET NULL,
+       status smallint NOT NULL DEFAULT 0,
+       admin_note text,
+       created_at timestamptz NOT NULL DEFAULT now(),
+       decided_at timestamptz
+     )`,
+  );
+  await db.query(
+    'CREATE INDEX IF NOT EXISTS payment_requests_shop_idx ON barber.payment_requests (shop_id, created_at DESC)',
+  );
+  await db.query(
+    'CREATE INDEX IF NOT EXISTS payment_requests_status_idx ON barber.payment_requests (status, created_at DESC)',
+  );
+  await db.query('CREATE INDEX IF NOT EXISTS receipts_created_idx ON barber.receipts (created_at)');
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS barber.settings (
+       key text PRIMARY KEY,
+       value text NOT NULL,
+       updated_at timestamptz NOT NULL DEFAULT now()
+     )`,
   );
   await db.query(
     `CREATE TABLE IF NOT EXISTS barber.worlds (
@@ -189,6 +247,7 @@ export type ShopRow = {
   address: string;
   area: string | null;
   member_role?: string;
+  subscribed_until?: Date | string | null;
 };
 
 function slugify(value: string): string {
@@ -218,10 +277,17 @@ export async function createShop(
     slug = `${base}-${attempt + 1}`;
   }
   const { rows } = await db.query<ShopRow>(
-    `INSERT INTO barber.shops (id, slug, name, address, area)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, slug, name, address, area`,
-    [input.id, slug, input.name.slice(0, 100), input.address.slice(0, 200), input.area.slice(0, 60)],
+    `INSERT INTO barber.shops (id, slug, name, address, area, subscribed_until)
+     VALUES ($1, $2, $3, $4, $5, now() + ($6::int * interval '1 day'))
+     RETURNING id, slug, name, address, area, subscribed_until`,
+    [
+      input.id,
+      slug,
+      input.name.slice(0, 100),
+      input.address.slice(0, 200),
+      input.area.slice(0, 60),
+      TRIAL_DAYS,
+    ],
   );
   await db.query(
     'INSERT INTO barber.memberships (shop_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
@@ -344,11 +410,7 @@ export async function saveBooking(db: Db, customerId: string, booking: Booking):
 }
 
 /** Write the agenda of one customer, replacing whatever was stored for them. */
-export async function saveBookings(
-  db: Db,
-  customerId: string,
-  bookings: Booking[],
-): Promise<void> {
+export async function saveBookings(db: Db, customerId: string, bookings: Booking[]): Promise<void> {
   const shopUuids = Object.values(SHOP_IDS);
   const run = async (query: QueryFn) => {
     const kept = bookings
@@ -474,4 +536,273 @@ export async function loadWorldSnapshot(db: Db, subject: string): Promise<World 
     [subject],
   );
   return rows[0]?.data ?? null;
+}
+
+/** One payment proof image. Kept in Vercel Blob when configured, else in Postgres. */
+export type ReceiptRow = {
+  id: string;
+  shop_id: string;
+  user_id: string;
+  mime: string;
+  bytes: number;
+  storage: 'blob' | 'db';
+  url: string | null;
+  data: Uint8Array | Buffer | null;
+  created_at: Date | string;
+};
+
+export async function createReceipt(
+  db: Db,
+  input: {
+    id: string;
+    shopId: string;
+    userId: string;
+    mime: string;
+    bytes: number;
+    storage: 'blob' | 'db';
+    url: string | null;
+    data: Uint8Array | Buffer | null;
+  },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO barber.receipts (id, shop_id, user_id, mime, bytes, storage, url, data)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      input.id,
+      input.shopId,
+      input.userId,
+      input.mime,
+      input.bytes,
+      input.storage,
+      input.url,
+      input.data,
+    ],
+  );
+}
+
+export async function getReceipt(db: Db, id: string): Promise<ReceiptRow | null> {
+  const { rows } = await db.query<ReceiptRow>(
+    'SELECT id, shop_id, user_id, mime, bytes, storage, url, data, created_at FROM barber.receipts WHERE id = $1',
+    [id],
+  );
+  return rows[0] ?? null;
+}
+
+export type RequestRow = {
+  id: string;
+  shop_id: string;
+  user_id: string;
+  plan: PlanId;
+  method: PaymentMethod;
+  amount_millimes: number;
+  note: string | null;
+  receipt_id: string | null;
+  status: number;
+  admin_note: string | null;
+  created_at: Date | string;
+  decided_at: Date | string | null;
+};
+
+export type PaymentRequestView = {
+  id: string;
+  shopId: string;
+  shopName: string;
+  plan: PlanId;
+  method: PaymentMethod;
+  amount: number;
+  note: string | null;
+  receiptId: string | null;
+  status: RequestStatus;
+  adminNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+  ownerName: string;
+  ownerEmail: string | null;
+};
+
+const iso = (value: Date | string | null): string | null =>
+  value ? new Date(value).toISOString() : null;
+
+export async function hasPendingRequest(db: Db, shopId: string): Promise<boolean> {
+  const { rows } = await db.query<{ id: string }>(
+    'SELECT id FROM barber.payment_requests WHERE shop_id = $1 AND status = 0 LIMIT 1',
+    [shopId],
+  );
+  return rows.length > 0;
+}
+
+export async function createPaymentRequest(
+  db: Db,
+  input: {
+    id: string;
+    shopId: string;
+    userId: string;
+    plan: PlanId;
+    method: PaymentMethod;
+    amountMillimes: number;
+    note: string | null;
+    receiptId: string | null;
+  },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO barber.payment_requests
+       (id, shop_id, user_id, plan, method, amount_millimes, note, receipt_id, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)`,
+    [
+      input.id,
+      input.shopId,
+      input.userId,
+      input.plan,
+      input.method,
+      input.amountMillimes,
+      input.note,
+      input.receiptId,
+    ],
+  );
+}
+
+/** Requests of one salon, newest first — what the owner sees in the payment panel. */
+export async function listShopRequests(
+  db: Db,
+  shopId: string,
+  limit = 10,
+): Promise<PaymentRequestView[]> {
+  const { rows } = await db.query<
+    RequestRow & { shop_name: string; owner_name: string; owner_email: string | null }
+  >(
+    `SELECT r.*, s.name AS shop_name, u.display_name AS owner_name, u.email AS owner_email
+     FROM barber.payment_requests r
+       JOIN barber.shops s ON s.id = r.shop_id
+       JOIN barber.users u ON u.id = r.user_id
+     WHERE r.shop_id = $1 ORDER BY r.created_at DESC LIMIT $2`,
+    [shopId, limit],
+  );
+  return rows.map(toRequestView);
+}
+
+/** Every request, for the admin dashboard. `status` filters the queue. */
+export async function listAdminRequests(
+  db: Db,
+  status: RequestStatus | 'all' = 'pending',
+  limit = 60,
+): Promise<PaymentRequestView[]> {
+  const params: unknown[] = [];
+  let where = '';
+  if (status !== 'all') {
+    params.push(REQUEST_STATUS_TO_CODE[status]);
+    where = 'WHERE r.status = $1';
+  }
+  params.push(limit);
+  const { rows } = await db.query<
+    RequestRow & { shop_name: string; owner_name: string; owner_email: string | null }
+  >(
+    `SELECT r.*, s.name AS shop_name, u.display_name AS owner_name, u.email AS owner_email
+     FROM barber.payment_requests r
+       JOIN barber.shops s ON s.id = r.shop_id
+       JOIN barber.users u ON u.id = r.user_id
+     ${where}
+     ORDER BY r.created_at DESC LIMIT $${params.length}`,
+    params,
+  );
+  return rows.map(toRequestView);
+}
+
+function toRequestView(
+  row: RequestRow & { shop_name: string; owner_name: string; owner_email: string | null },
+): PaymentRequestView {
+  return {
+    id: row.id,
+    shopId: row.shop_id,
+    shopName: row.shop_name,
+    plan: row.plan,
+    method: row.method,
+    amount: Math.round(row.amount_millimes / 1000),
+    note: row.note,
+    receiptId: row.receipt_id,
+    status: CODE_TO_REQUEST_STATUS[row.status] ?? 'pending',
+    adminNote: row.admin_note,
+    createdAt: iso(row.created_at) ?? '',
+    decidedAt: iso(row.decided_at),
+    ownerName: row.owner_name,
+    ownerEmail: row.owner_email,
+  };
+}
+
+/**
+ * Approve or reject once. The conditional update is the lock: a second click
+ * returns null instead of extending the subscription twice.
+ */
+export async function decideRequest(
+  db: Db,
+  id: string,
+  decision: 'approved' | 'rejected',
+  adminNote: string | null,
+): Promise<{ shopId: string; plan: PlanId } | null> {
+  const { rows } = await db.query<{ shop_id: string; plan: PlanId }>(
+    `UPDATE barber.payment_requests
+     SET status = $2, admin_note = $3, decided_at = now()
+     WHERE id = $1 AND status = 0
+     RETURNING shop_id, plan`,
+    [id, REQUEST_STATUS_TO_CODE[decision], adminNote],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const days = PLANS[row.plan]?.days ?? 0;
+  if (decision === 'approved' && days > 0) {
+    await db.query(
+      `UPDATE barber.shops
+       SET subscribed_until = GREATEST(COALESCE(subscribed_until, now()), now()) + ($2::int * interval '1 day')
+       WHERE id = $1`,
+      [row.shop_id, days],
+    );
+  }
+  return { shopId: row.shop_id, plan: row.plan };
+}
+
+export async function shopSubscription(db: Db, shopId: string): Promise<Date | string | null> {
+  const { rows } = await db.query<{ subscribed_until: Date | string | null }>(
+    'SELECT subscribed_until FROM barber.shops WHERE id = $1',
+    [shopId],
+  );
+  return rows[0]?.subscribed_until ?? null;
+}
+
+/** Receipts older than the retention window, so the caller can delete the blobs too. */
+export async function expiredReceipts(
+  db: Db,
+  days: number,
+): Promise<{ id: string; storage: string; url: string | null; shop_id: string }[]> {
+  const { rows } = await db.query<{
+    id: string;
+    storage: string;
+    url: string | null;
+    shop_id: string;
+  }>(
+    `SELECT id, storage, url, shop_id FROM barber.receipts
+     WHERE created_at < now() - ($1::int * interval '1 day')`,
+    [days],
+  );
+  return rows;
+}
+
+export async function deleteReceipts(db: Db, ids: string[]): Promise<void> {
+  if (!ids.length) return;
+  await db.query('DELETE FROM barber.receipts WHERE id = ANY($1::uuid[])', [ids]);
+}
+
+export async function getSettings(db: Db): Promise<Record<string, string>> {
+  const { rows } = await db.query<{ key: string; value: string }>(
+    'SELECT key, value FROM barber.settings',
+  );
+  return Object.fromEntries(rows.map((row) => [row.key, row.value]));
+}
+
+export async function setSettings(db: Db, values: Record<string, string>): Promise<void> {
+  for (const [key, value] of Object.entries(values)) {
+    await db.query(
+      `INSERT INTO barber.settings (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [key, value],
+    );
+  }
 }

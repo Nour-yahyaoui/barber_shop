@@ -26,6 +26,9 @@ import sparkles from 'actix-icons/icon/sparkles';
 import filter from 'actix-icons/icon/sliders-horizontal';
 import bell from 'actix-icons/icon/bell';
 import scan from 'actix-icons/icon/scan-line';
+import card from 'actix-icons/icon/credit-card';
+import upload from 'actix-icons/icon/upload';
+import receipt from 'actix-icons/icon/receipt';
 const icons = {
   home,
   search,
@@ -55,6 +58,9 @@ const icons = {
   filter,
   bell,
   scan,
+  card,
+  upload,
+  receipt,
 };
 export type IconName = keyof typeof icons;
 export function Icon({

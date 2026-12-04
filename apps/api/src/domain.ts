@@ -156,8 +156,9 @@ export function book(
   )
     throw new DomainError(409, 'Ce créneau vient d’être réservé. Essayez un autre horaire.');
   if (
-    w.bookings.filter((b) => b.customer === w.customer && ['pending', 'accepted'].includes(b.status))
-      .length >= 3
+    w.bookings.filter(
+      (b) => b.customer === w.customer && ['pending', 'accepted'].includes(b.status),
+    ).length >= 3
   )
     throw new DomainError(409, 'Vous avez déjà trois rendez-vous en cours.');
   if (w.bookings.length >= 150)

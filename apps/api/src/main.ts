@@ -4,13 +4,25 @@ import { NestFactory } from '@nestjs/core';
 import type { Request, Response } from 'express';
 import { randomBytes, randomUUID, createHmac } from 'node:crypto';
 import { Pool } from 'pg';
-import { put } from '@vercel/blob';
+import { del, put } from '@vercel/blob';
 import { shops, services } from './catalog';
 import {
   type Db,
   addMemberByEmail,
+  createPaymentRequest,
+  createReceipt,
   createShop,
+  decideRequest,
+  deleteReceipts,
   ensureSchema,
+  expiredReceipts,
+  getReceipt,
+  getSettings,
+  hasPendingRequest,
+  listAdminRequests,
+  listShopRequests,
+  setSettings,
+  shopSubscription,
   findOwnedShop,
   findShopByOwner,
   findUser,
@@ -41,6 +53,19 @@ import {
   redeem,
   stampBalance,
 } from './domain';
+import {
+  MAX_RECEIPT_BYTES,
+  PLANS,
+  PLAN_IDS,
+  RECEIPT_MIME,
+  RECEIPT_TTL_DAYS,
+  isMethod,
+  isPlan,
+  subscriptionFrom,
+  trialUntil,
+  type PlanId,
+  type Subscription,
+} from './payments';
 type Profile = {
   provider: 'google';
   subject: string;
@@ -63,7 +88,10 @@ function withoutPrice<T extends object>(item: T): T {
 const worlds = new Map<string, World>();
 const sessions = new Map<string, Session>();
 const attempts = new Map<string, { count: number; reset: number }>();
-const accountUploads = new Map<string, { id: string; url: string; kind: 'logo' | 'work'; createdAt: string }[]>();
+const accountUploads = new Map<
+  string,
+  { id: string; url: string; kind: 'logo' | 'work'; createdAt: string }[]
+>();
 const MAX_UPLOADS_PER_ACCOUNT = 10;
 const WORLD_TTL = 7 * 86400000;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -167,7 +195,10 @@ function ensureSchemaOnce(): Promise<boolean> {
     schemaReady = ensureSchema(db)
       .then(() => true)
       .catch((error: unknown) => {
-        console.error('schema bootstrap failed', error instanceof Error ? error.message : 'unknown');
+        console.error(
+          'schema bootstrap failed',
+          error instanceof Error ? error.message : 'unknown',
+        );
         schemaReady = null;
         return false;
       });
@@ -267,12 +298,15 @@ async function setBookingStatus(bookingId: string, status: Booking['status']): P
   if (!db || !(await ensureSchemaOnce())) return;
   const code = { pending: 0, accepted: 1, completed: 2, cancelled: 3 }[status];
   try {
-    await db.query(
-      'UPDATE barber.bookings SET status = $2 WHERE id = $1 AND status <> $2',
-      [bookingId, code],
-    );
+    await db.query('UPDATE barber.bookings SET status = $2 WHERE id = $1 AND status <> $2', [
+      bookingId,
+      code,
+    ]);
   } catch (error) {
-    console.error('booking status update failed', error instanceof Error ? error.message : 'unknown');
+    console.error(
+      'booking status update failed',
+      error instanceof Error ? error.message : 'unknown',
+    );
   }
 }
 
@@ -281,7 +315,9 @@ function startGoogleAuth(req: Request, res: Response) {
     throw new DomainError(503, 'Connexion Google indisponible : identifiants OAuth manquants.');
   const issued = Date.now().toString(36);
   const nonce = randomBytes(16).toString('base64url');
-  const signature = createHmac('sha256', sessionSecret).update(`${issued}.${nonce}`).digest('base64url');
+  const signature = createHmac('sha256', sessionSecret)
+    .update(`${issued}.${nonce}`)
+    .digest('base64url');
   const state = `${issued}.${nonce}.${signature}`;
   res.cookie('barber_oauth', nonce, {
     httpOnly: true,
@@ -302,6 +338,122 @@ function startGoogleAuth(req: Request, res: Response) {
 }
 
 type SessionLike = { worldId: string; role: Role; expires: number; profile?: Profile };
+
+/** Who may open the admin dashboard. Server-side only: the UI never decides this. */
+const ADMIN_EMAILS = new Set(
+  [
+    // The shop's own address stays admin even if the env var is missing.
+    'iyedomri922@gmail.com',
+    ...(process.env.ADMIN_EMAILS ?? process.env.BARBER_EMAILS ?? '').split(','),
+  ]
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+const isAdmin = (email: string | null | undefined): boolean =>
+  Boolean(email) && ADMIN_EMAILS.has(String(email).toLowerCase());
+
+const RECEIPT_KEYS = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+} as const;
+
+type ReceiptInput = { contentType: string; dataBase64: string };
+
+/** Store one receipt image: Vercel Blob when configured, Postgres otherwise. */
+async function storeReceipt(shopId: string, userId: string, input: ReceiptInput) {
+  if (!(RECEIPT_MIME as readonly string[]).includes(input.contentType))
+    throw new DomainError(400, 'Joignez une image JPEG, PNG ou WebP.');
+  const data = Buffer.from(input.dataBase64, 'base64');
+  if (!data.length) throw new DomainError(400, 'Le fichier est vide.');
+  if (data.length > MAX_RECEIPT_BYTES)
+    throw new DomainError(413, 'Le reçu doit faire moins de 3 Mo.');
+  const id = randomUUID();
+  if (process.env.BLOB_READ_WRITE_TOKEN) {
+    const blob = await put(
+      `receipts/${shopId}/${id}.${RECEIPT_KEYS[input.contentType as keyof typeof RECEIPT_KEYS]}`,
+      data,
+      { access: 'public', contentType: input.contentType },
+    );
+    return {
+      id,
+      mime: input.contentType,
+      bytes: data.length,
+      storage: 'blob' as const,
+      url: blob.url as string | null,
+      data: null,
+    };
+  }
+  return {
+    id,
+    mime: input.contentType,
+    bytes: data.length,
+    storage: 'db' as const,
+    url: null,
+    data,
+  };
+}
+
+/** Receipts are kept three months, then deleted (blob and row together). */
+async function purgeOldReceipts(): Promise<number> {
+  if (!db || !(await ensureSchemaOnce())) return 0;
+  try {
+    const expired = await expiredReceipts(db, RECEIPT_TTL_DAYS);
+    if (!expired.length) return 0;
+    if (process.env.BLOB_READ_WRITE_TOKEN) {
+      for (const row of expired) {
+        if (row.storage !== 'blob' || !row.url) continue;
+        try {
+          await del(row.url);
+        } catch (error) {
+          console.error('blob delete failed', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+    }
+    await deleteReceipts(
+      db,
+      expired.map((row) => row.id),
+    );
+    return expired.length;
+  } catch (error) {
+    console.error('receipt purge failed', error instanceof Error ? error.message : 'unknown');
+    return 0;
+  }
+}
+
+/** Where a salon owner sends the money. Set once, from the admin dashboard. */
+async function paymentDetails() {
+  const empty = { d17Number: '', rib: '', accountName: '', note: '' };
+  if (!db || !(await ensureSchemaOnce())) return empty;
+  try {
+    const settings = await getSettings(db);
+    return {
+      d17Number: settings.d17_number ?? '',
+      rib: settings.rib ?? '',
+      accountName: settings.account_name ?? '',
+      note: settings.payment_note ?? '',
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function subscriptionOf(shopId: string): Promise<Subscription> {
+  if (!db || !(await ensureSchemaOnce())) return subscriptionFrom(null);
+  try {
+    return subscriptionFrom(await shopSubscription(db, shopId));
+  } catch {
+    return subscriptionFrom(null);
+  }
+}
+
+function requireAdmin(session?: SessionLike): Profile {
+  if (!session?.profile) throw new DomainError(401, 'Connectez-vous avec Google.');
+  if (!isAdmin(session.profile.email))
+    throw new DomainError(403, 'Cette page est réservée à l’administration.');
+  return session.profile;
+}
 
 /** The people who work in a salon, owner first. Empty when the database is away. */
 async function teamOf(shopId: string) {
@@ -344,9 +496,10 @@ async function finishGoogleAuth(req: Request, res: Response) {
   if (!OAUTH_ENABLED) return fail('disabled');
   const state = typeof req.query.state === 'string' ? req.query.state : '';
   const [issued, nonce, signature] = state.split('.');
-  const expected = issued && nonce
-    ? createHmac('sha256', sessionSecret).update(`${issued}.${nonce}`).digest('base64url')
-    : '';
+  const expected =
+    issued && nonce
+      ? createHmac('sha256', sessionSecret).update(`${issued}.${nonce}`).digest('base64url')
+      : '';
   const age = issued ? Date.now() - parseInt(issued, 36) : Number.POSITIVE_INFINITY;
   if (!signature || signature !== expected || !(age >= 0 && age < 600000)) return fail('state');
   res.clearCookie('barber_oauth', { path: '/' });
@@ -410,8 +563,12 @@ async function finishGoogleAuth(req: Request, res: Response) {
   const role: Role = memberShop || BARBER_EMAILS.has(email) ? 'barber' : 'customer';
   const worldKey = `google:${subject}`;
   const world =
-    (await loadWorld(subject, profile.userId, profile.name, role === 'barber' ? 'atelier' : undefined)) ||
-    userWorld(profile);
+    (await loadWorld(
+      subject,
+      profile.userId,
+      profile.name,
+      role === 'barber' ? 'atelier' : undefined,
+    )) || userWorld(profile);
   world.customer = profile.name;
   world.expires = Date.now() + WORLD_TTL;
   if (worlds.size < 5000) worlds.set(worldKey, world);
@@ -493,8 +650,7 @@ class ApiController {
             } as Session)
           : undefined;
       const session = signedSession || (token ? sessions.get(token) : undefined);
-      let world =
-        session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
+      let world = session && session.expires > Date.now() ? worlds.get(session.worldId) : undefined;
       if (session?.profile && !session.profile.userId && pool)
         session.profile.userId = await resolveUserId(session.profile);
       if (session?.profile && (!world || world.expires < Date.now())) {
@@ -514,7 +670,12 @@ class ApiController {
       const persist = async () => {
         if (!session?.profile || !world) return;
         world.expires = Date.now() + WORLD_TTL;
-        await saveWorld(session.profile.subject, world, session.profile.userId, session.role === 'customer');
+        await saveWorld(
+          session.profile.subject,
+          world,
+          session.profile.userId,
+          session.role === 'customer',
+        );
       };
       if (path === '/health' && req.method === 'GET') {
         let database = pool ? 'unreachable' : 'memory';
@@ -537,7 +698,10 @@ class ApiController {
             worldTable = Boolean(rows[0]?.worlds);
             bookingTable = Boolean(rows[0]?.bookings);
           } catch (error) {
-            console.error('database ping failed', error instanceof Error ? error.message : 'unknown');
+            console.error(
+              'database ping failed',
+              error instanceof Error ? error.message : 'unknown',
+            );
           }
         }
         return res.json({
@@ -547,6 +711,8 @@ class ApiController {
           identityTable,
           worldTable,
           bookingTable,
+          admins: ADMIN_EMAILS.size,
+          receiptStorage: process.env.BLOB_READ_WRITE_TOKEN ? 'blob' : 'postgres',
         });
       }
       if (path === '/catalog' && req.method === 'GET')
@@ -588,10 +754,7 @@ class ApiController {
       }
       if (path === '/shops' && req.method === 'POST') {
         if (!session?.profile)
-          throw new DomainError(
-            403,
-            'Connectez-vous avec Google pour ouvrir votre salon.',
-          );
+          throw new DomainError(403, 'Connectez-vous avec Google pour ouvrir votre salon.');
         const userId = session.profile.userId;
         if (!userId || !db)
           throw new DomainError(503, 'La base de données est indisponible. Réessayez.');
@@ -626,8 +789,152 @@ class ApiController {
         });
         return res.status(201).json({ shop });
       }
-      if (path === '/shops/staff' && req.method === 'POST')
-        return await addStaff(req, session);
+      if (path === '/shops/staff' && req.method === 'POST') return await addStaff(req, session);
+
+      // ---------- receipts: owner or admin, never the open web ----------
+      const receiptMatch = path.match(/^\/receipts\/([a-z0-9-]+)$/);
+      if (receiptMatch && req.method === 'GET') {
+        if (!session?.profile) throw new DomainError(401, 'Connectez-vous pour voir ce reçu.');
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const receipt = await getReceipt(db, receiptMatch[1]);
+        if (!receipt) throw new DomainError(404, 'Reçu introuvable ou supprimé.');
+        const allowed =
+          isAdmin(session.profile.email) || receipt.user_id === session.profile.userId;
+        if (!allowed) throw new DomainError(403, 'Ce reçu ne vous appartient pas.');
+        res.setHeader('Content-Type', receipt.mime);
+        res.setHeader('Cache-Control', 'private, no-store');
+        if (receipt.storage === 'blob' && receipt.url) {
+          const upstream = await fetch(receipt.url);
+          if (!upstream.ok) throw new DomainError(502, 'Le reçu est momentanément indisponible.');
+          return res.send(Buffer.from(await upstream.arrayBuffer()));
+        }
+        if (!receipt.data) throw new DomainError(410, 'Ce reçu a été supprimé.');
+        return res.send(Buffer.from(receipt.data as Uint8Array));
+      }
+
+      // ---------- the payment panel of a salon ----------
+      if (path === '/payments' && req.method === 'GET') {
+        if (!session?.profile?.userId)
+          throw new DomainError(403, 'Connectez-vous avec Google pour gérer votre abonnement.');
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const shop = await findShopByOwner(db, session.profile.userId);
+        if (!shop) throw new DomainError(404, 'Ouvrez d’abord votre salon.');
+        return res.json({
+          subscription: subscriptionFrom(shop.subscribed_until ?? null),
+          plans: PLAN_IDS.map((id) => PLANS[id]),
+          details: await paymentDetails(),
+          requests: await listShopRequests(db, shop.id),
+          pending: await hasPendingRequest(db, shop.id),
+        });
+      }
+      if (path === '/payments' && req.method === 'POST') {
+        if (!session?.profile?.userId)
+          throw new DomainError(403, 'Connectez-vous avec Google pour payer votre abonnement.');
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const shop = await findShopByOwner(db, session.profile.userId);
+        if (!shop) throw new DomainError(404, 'Ouvrez d’abord votre salon.');
+        const { plan, method } = req.body;
+        if (!isPlan(plan)) throw new DomainError(400, 'Choisissez une formule.');
+        if (!isMethod(method)) throw new DomainError(400, 'Choisissez D17 ou espèces.');
+        const note = typeof req.body.note === 'string' ? req.body.note.trim().slice(0, 280) : '';
+        if (await hasPendingRequest(db, shop.id))
+          throw new DomainError(409, 'Une demande est déjà en attente chez l’administrateur.');
+        const receipt = req.body.receipt as ReceiptInput | undefined;
+        if (method === 'd17' && !receipt?.dataBase64)
+          throw new DomainError(400, 'Joignez la capture du paiement D17.');
+        let receiptId: string | null = null;
+        if (receipt?.dataBase64) {
+          const stored = await storeReceipt(shop.id, session.profile.userId, receipt);
+          await createReceipt(db, { ...stored, shopId: shop.id, userId: session.profile.userId });
+          receiptId = stored.id;
+        }
+        const id = randomUUID();
+        await createPaymentRequest(db, {
+          id,
+          shopId: shop.id,
+          userId: session.profile.userId,
+          plan,
+          method,
+          amountMillimes: PLANS[plan].millimes,
+          note: note || null,
+          receiptId,
+        });
+        void purgeOldReceipts();
+        const [request] = await listShopRequests(db, shop.id, 1);
+        return res
+          .status(201)
+          .json({ request, subscription: await subscriptionOf(shop.id), pending: true });
+      }
+
+      // ---------- admin dashboard ----------
+      if (path === '/admin/overview' && req.method === 'GET') {
+        const admin = requireAdmin(session);
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const status =
+          req.query.status === 'all' ||
+          req.query.status === 'approved' ||
+          req.query.status === 'rejected'
+            ? (req.query.status as 'all' | 'approved' | 'rejected')
+            : 'pending';
+        const requests = await listAdminRequests(db, status);
+        const pending = await listAdminRequests(db, 'pending', 200);
+        const approved = await listAdminRequests(db, 'approved', 200);
+        await purgeOldReceipts();
+        return res.json({
+          admin: { email: admin.email, name: admin.name },
+          status,
+          requests,
+          stats: {
+            pending: pending.length,
+            approved: approved.length,
+            collected: approved.reduce((sum, item) => sum + item.amount, 0),
+          },
+          details: await paymentDetails(),
+          receiptStorage: process.env.BLOB_READ_WRITE_TOKEN ? 'blob' : 'postgres',
+        });
+      }
+      const decisionMatch = path.match(/^\/admin\/requests\/([a-z0-9-]+)\/(approve|reject)$/);
+      if (decisionMatch && req.method === 'POST') {
+        requireAdmin(session);
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const note = typeof req.body.note === 'string' ? req.body.note.trim().slice(0, 280) : null;
+        const decision = decisionMatch[2] === 'approve' ? 'approved' : 'rejected';
+        const changed = await decideRequest(db, decisionMatch[1], decision, note);
+        if (!changed) throw new DomainError(409, 'Cette demande a déjà été traitée.');
+        return res.json({
+          decision,
+          subscription: await subscriptionOf(changed.shopId),
+        });
+      }
+      if (path === '/admin/settings' && req.method === 'POST') {
+        requireAdmin(session);
+        if (!db || !(await ensureSchemaOnce()))
+          throw new DomainError(503, 'La base de données est indisponible.');
+        const clean = (value: unknown, max: number) =>
+          typeof value === 'string' ? value.trim().slice(0, max) : '';
+        const d17Number = clean(req.body.d17Number, 20);
+        const rib = clean(req.body.rib, 34);
+        const accountName = clean(req.body.accountName, 80);
+        const note = clean(req.body.note, 280);
+        if (d17Number && !/^[0-9 +().-]{6,20}$/.test(d17Number))
+          throw new DomainError(400, 'Numéro D17 invalide.');
+        if (rib && !/^[0-9A-Za-z ]{10,34}$/.test(rib))
+          throw new DomainError(400, 'RIB invalide (10 à 34 caractères).');
+        if (!d17Number && !rib)
+          throw new DomainError(400, 'Renseignez au moins un numéro D17 ou un RIB.');
+        await setSettings(db, {
+          d17_number: d17Number,
+          rib,
+          account_name: accountName,
+          payment_note: note,
+        });
+        return res.json({ details: await paymentDetails() });
+      }
       if (!session || !world) throw new DomainError(401, 'Connectez-vous ou continuez en démo.');
       const w = world,
         role = session.role;
@@ -673,6 +980,12 @@ class ApiController {
         }
       }
       const userId = session.profile?.userId ?? null;
+      let subscription: Subscription | null = null;
+      if (ownerShop && session.profile) {
+        subscription = await subscriptionOf(ownerShop.id);
+        // A real salon trades while its subscription runs; the demo keeps its own switch.
+        if (role === 'barber') w.paid = subscription.active;
+      }
       if (path === '/state' && req.method === 'GET') {
         const page = Math.max(1, Number(req.query.page) || 1),
           limit = 20;
@@ -698,7 +1011,11 @@ class ApiController {
           demo: !session.profile,
           provider: session.profile?.provider ?? null,
           profile: session.profile
-            ? { name: session.profile.name, email: session.profile.email, picture: session.profile.picture }
+            ? {
+                name: session.profile.name,
+                email: session.profile.email,
+                picture: session.profile.picture,
+              }
             : null,
           name:
             role === 'barber'
@@ -716,6 +1033,10 @@ class ApiController {
               }
             : null,
           paid: w.paid,
+          admin: isAdmin(session.profile?.email),
+          subscription,
+          pendingPayment: ownerShop && db ? await hasPendingRequest(db, ownerShop.id) : false,
+          paymentDetails: role === 'barber' ? await paymentDetails() : null,
           stamps: stampBalance(w),
           referrals: w.referrals,
           referralAwarded: w.referralAwarded,
@@ -762,6 +1083,8 @@ class ApiController {
         return res.json(withoutPrice(changed));
       }
       if (path === '/demo/subscription' && req.method === 'POST') {
+        if (session.profile)
+          throw new DomainError(403, 'Votre abonnement réel se règle dans l’onglet Paiement.');
         if (role !== 'barber') throw new DomainError(403, 'Réservé à la démo barbier.');
         if (typeof req.body.paid !== 'boolean') throw new DomainError(400, 'État invalide.');
         w.paid = req.body.paid;
@@ -821,7 +1144,10 @@ class ApiController {
         const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'upload.webp';
         const uploadKind: 'logo' | 'work' = kind === 'logo' ? 'logo' : 'work';
         if (!process.env.BLOB_READ_WRITE_TOKEN) {
-          throw new DomainError(501, 'Stockage Vercel Blob non configuré (BLOB_READ_WRITE_TOKEN manquant).');
+          throw new DomainError(
+            501,
+            'Stockage Vercel Blob non configuré (BLOB_READ_WRITE_TOKEN manquant).',
+          );
         }
         const blob = await put(`barber/${w.id}/${uploadKind}-${Date.now()}-${safeName}`, buffer, {
           access: 'public',
